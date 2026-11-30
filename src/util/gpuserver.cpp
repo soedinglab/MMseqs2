@@ -5,6 +5,7 @@
 #include "IndexReader.h"
 #include "SubstitutionMatrix.h"
 #include "NucleotideMatrix.h"
+#include "Sequence.h"
 
 // #define HAVE_CUDA 1
 #ifdef HAVE_CUDA
@@ -45,7 +46,7 @@ int gpuserver(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     const unsigned int maxResults = packedDb
-        ? (unsigned int) std::max(par.maxResListLen, std::min(dbr->getSize(), (size_t) Parameters::AUX_RESCORE_TOP_N))
+        ? (unsigned int) std::max(par.maxResListLen, std::min(dbr->getSize(), (size_t) Sequence::AUX_RESCORE_TOP_N))
         : (unsigned int) par.maxResListLen;
 
     std::vector<size_t> offsets;

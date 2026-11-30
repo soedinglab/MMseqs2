@@ -543,6 +543,8 @@ public:
     };
     static std::vector<SeqAuxInfo> auxRegistry;
     static std::string auxProfileSuffix;
+    // hits of the ungapped prefilter on a packed DB that get the aux channel added
+    static const size_t AUX_RESCORE_TOP_N = 100000;
     static void registerAuxSplit(unsigned int extFlag,
                                  const unsigned char *primary,
                                  const unsigned char *aux,

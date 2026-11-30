@@ -109,7 +109,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         Debug(Debug::WARNING) << "GPU prefilter scores the primary alphabet only: the query DB has no aux channel\n";
     }
     // a packed DB is searched in batches, so keep the per-query result list no larger than the DB
-    const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Parameters::AUX_RESCORE_TOP_N)
+    const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Sequence::AUX_RESCORE_TOP_N)
                                      : (packedTarget ? std::min(tdbr->getSize(), par.maxResListLen) : par.maxResListLen);
     Sequence *seqAux = (qAuxProfileDbr != NULL)
         ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
@@ -517,7 +517,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                            << "scoring the primary alphabet only\n";
     }
 
-    const size_t topNAux = useAux ? Parameters::AUX_RESCORE_TOP_N : 0;
+    const size_t topNAux = useAux ? Sequence::AUX_RESCORE_TOP_N : 0;
     size_t rescoreCount = 0;
 #ifdef OPENMP
     omp_set_nested(1);
