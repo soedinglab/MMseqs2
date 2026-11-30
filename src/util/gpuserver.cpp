@@ -83,8 +83,7 @@ int gpuserver(int argc, const char **argv, const Command& command) {
     sigaction(SIGTERM, &act, NULL);
 
     std::string shmFile = GPUSharedMemory::getShmHash(par.db1);
-    GPUSharedMemory* layout = GPUSharedMemory::alloc(shmFile, par.maxSeqLen, maxResults);
-    layout->packedDb = packedDb;
+    GPUSharedMemory* layout = GPUSharedMemory::alloc(shmFile, par.maxSeqLen, maxResults, packedDb);
     Debug(Debug::WARNING) << shmFile << "\n";
     while (keepRunning) {
         if (layout->state.load(std::memory_order_acquire) == GPUSharedMemory::READY) {

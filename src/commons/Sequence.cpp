@@ -30,6 +30,15 @@ void Sequence::registerAuxSplit(unsigned int extFlag,
     auxRegistry.push_back(info);
 }
 
+BaseMatrix *Sequence::getAuxSubMat(const SeqAuxInfo &info, float bitFactor, float scoreBias) {
+    std::string matName("aux.out");
+    std::string matData(reinterpret_cast<const char*>(info.auxMatData), info.auxMatDataLen);
+    char *serialized = BaseMatrix::serialize(matName, matData);
+    BaseMatrix *subMat = new SubstitutionMatrix(serialized, bitFactor, scoreBias);
+    free(serialized);
+    return subMat;
+}
+
 const Sequence::SeqAuxInfo* Sequence::getAuxInfo(int seqType) {
     unsigned int extDbtype = DBReader<DBKeyType>::getExtendedDbtype(seqType);
     for (size_t i = 0; i < auxRegistry.size(); i++) {

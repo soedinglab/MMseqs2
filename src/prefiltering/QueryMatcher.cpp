@@ -65,6 +65,7 @@ QueryMatcher::QueryMatcher(IndexTable *indexTable, SequenceLookup *sequenceLooku
     // needed for p-value calc.
     ungappedAlignment = NULL;
     ungappedAlignmentAux = NULL;
+    queryHasAux = false;
     if (diagonalScoring) {
         // Look up remap tables from the Sequence registry (registered by downstream projects e.g. Foldseek)
         const Sequence::SeqAuxInfo *auxInfo = Sequence::getAuxInfo(targetSeqType);
@@ -116,12 +117,13 @@ std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId
     } else {
         memset(compositionBias, 0, sizeof(float) * querySeq->L);
     }
+    queryHasAux = ungappedAlignmentAux != NULL && (querySeqAux != NULL || querySeq->numSequenceAux != NULL);
     if(diagonalScoring == true){
         ungappedAlignment->createProfile(querySeq, compositionBias);
-        if (ungappedAlignmentAux != NULL) {
+        if (queryHasAux) {
             if (querySeqAux != NULL) {
                 ungappedAlignmentAux->createProfile(querySeqAux, NULL, NULL);
-            } else if (querySeq->numSequenceAux != NULL) {
+            } else {
                 ungappedAlignmentAux->createProfile(querySeq, NULL, querySeq->numSequenceAux);
             }
         }
@@ -134,7 +136,7 @@ std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId
     if (diagonalScoring) {
         // write diagonal scores in count value
         ungappedAlignment->align(foundDiagonals, resultSize);
-        if (ungappedAlignmentAux != NULL && (querySeqAux != NULL || querySeq->numSequenceAux != NULL)) {
+        if (queryHasAux) {
             for (size_t i = 0; i < resultSize; i++) {
                 scoreBackup[i] = foundDiagonals[i].count;
                 foundDiagonals[i].count = 0;
@@ -428,7 +430,7 @@ void QueryMatcher::updateScoreBins(CounterResult *result, size_t elementCount) {
 
 unsigned int QueryMatcher::scoreSingleSequenceCombined(CounterResult &result) {
     unsigned int score = ungappedAlignment->scoreSingelSequenceByCounterResult(result);
-    if (ungappedAlignmentAux != NULL) {
+    if (queryHasAux) {
         score += ungappedAlignmentAux->scoreSingelSequenceByCounterResult(result);
     }
     return score;

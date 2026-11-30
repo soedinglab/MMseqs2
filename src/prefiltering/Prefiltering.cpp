@@ -81,31 +81,15 @@ Prefiltering::Prefiltering(const std::string &queryDB,
     }
 
     // Detect extended dbtype and load auxiliary matrix for dual ungapped scoring
-    // Both query and target must have aux data for dual scoring
+    // Both query and target must have aux data for dual scoring (a profile query: its aux-channel profile)
     ungappedSubMatAux = NULL;
     const Sequence::SeqAuxInfo *auxInfoTarget = Sequence::getAuxInfo(targetSeqType);
     const Sequence::SeqAuxInfo *auxInfoQuery  = Sequence::getAuxInfo(querySeqType);
     qAuxProfileDbr = NULL;
-    const bool queryIsProfile = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
-    bool haveQueryAuxProfile = false;
-    const std::string auxProfileDB = queryDB + Sequence::auxProfileSuffix;
-    if (par.useAuxScoring && queryIsProfile && Sequence::auxProfileSuffix.empty() == false
-        && FileUtil::fileExists((auxProfileDB + ".dbtype").c_str())) {
-        haveQueryAuxProfile = true;
-    }
-    if (par.useAuxScoring && auxInfoTarget != NULL && (auxInfoQuery != NULL || haveQueryAuxProfile)
-        && auxInfoTarget->auxMatData != NULL) {
-        std::string matName("aux.out");
-        std::string matData(reinterpret_cast<const char*>(auxInfoTarget->auxMatData), auxInfoTarget->auxMatDataLen);
-        char *serialized = BaseMatrix::serialize(matName, matData);
-        ungappedSubMatAux = new SubstitutionMatrix(serialized, 2.0, -0.2f);
-        free(serialized);
-        if (haveQueryAuxProfile) {
-            qAuxProfileDbr = new DBReader<DBKeyType>(auxProfileDB.c_str(), (auxProfileDB + ".index").c_str(),
-                                                      par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
-            qAuxProfileDbr->open(DBReader<DBKeyType>::NOSORT);
-            Debug(Debug::INFO) << "Using aux-channel query profile " << auxProfileDB
-                               << " for prefilter refinement\n";
+    if (par.useAuxScoring && auxInfoTarget != NULL && auxInfoTarget->auxMatData != NULL) {
+        qAuxProfileDbr = openAuxProfileDb(queryDB, querySeqType, par.threads);
+        if (auxInfoQuery != NULL || qAuxProfileDbr != NULL) {
+            ungappedSubMatAux = Sequence::getAuxSubMat(*auxInfoTarget, 2.0, -0.2f);
         }
     }
 
@@ -1067,6 +1051,19 @@ void Prefiltering::mergePrefilterSplits(const std::string &outDB, const std::str
     } else if (splitMode == Parameters::QUERY_DB_SPLIT) {
         DBWriter::mergeResults(outDB, outDBIndex, splitFiles);
     }
+}
+
+DBReader<DBKeyType> *Prefiltering::openAuxProfileDb(const std::string &queryDB, int querySeqType, int threads) {
+    const std::string auxProfileDB = queryDB + Sequence::auxProfileSuffix;
+    if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE) == false
+        || Sequence::auxProfileSuffix.empty() || FileUtil::fileExists((auxProfileDB + ".dbtype").c_str()) == false) {
+        return NULL;
+    }
+    DBReader<DBKeyType> *reader = new DBReader<DBKeyType>(auxProfileDB.c_str(), (auxProfileDB + ".index").c_str(), threads,
+                                                          DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+    reader->open(DBReader<DBKeyType>::NOSORT);
+    Debug(Debug::INFO) << "Using aux-channel query profile " << auxProfileDB << "\n";
+    return reader;
 }
 
 int Prefiltering::getKmerThreshold(const float sensitivity, const bool isProfile, const bool hasContextPseudoCnts, const SeqProf<int> kmerScore, const int kmerSize, const bool auxProfile) {

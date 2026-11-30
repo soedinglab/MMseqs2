@@ -166,6 +166,8 @@ protected:
     // matcher for diagonal
     UngappedAlignment *ungappedAlignment;
     UngappedAlignment *ungappedAlignmentAux;
+    // ungappedAlignmentAux holds a profile of the current query
+    bool queryHasAux;
 
     // score distribution of current query
     unsigned int *scoreSizes;

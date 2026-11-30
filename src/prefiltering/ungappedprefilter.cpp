@@ -18,6 +18,7 @@
 #include "UngappedAligner.h"
 #include "Masker.h"
 #include "FileUtil.h"
+#include "Prefiltering.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -34,13 +35,11 @@
 #include <signal.h>
 #endif
 
-static const int AUX_STATE_CNT = 12;
-
-// Aux channel scores per query position (AUX_STATE_CNT x L): from the query's aux-channel profile if given,
+// Aux channel scores per query position (auxStates x L): from the query's aux-channel profile if given,
 // otherwise from the query's aux sequence. Returns false if the profile does not match the query.
-static bool fillAuxTable(std::vector<int8_t> &table, const Sequence &qSeq, DBKeyType queryKey, BaseMatrix *subMatAux,
-                         DBReader<DBKeyType> *qAuxProfileDbr, Sequence *seqAux, unsigned int thread_idx) {
-    table.assign((size_t)AUX_STATE_CNT * qSeq.L, 0);
+static bool fillAuxTable(std::vector<int8_t> &table, int auxStates, const Sequence &qSeq, DBKeyType queryKey,
+                         BaseMatrix *subMatAux, DBReader<DBKeyType> *qAuxProfileDbr, Sequence *seqAux, unsigned int thread_idx) {
+    table.assign((size_t)auxStates * qSeq.L, 0);
     if (qAuxProfileDbr != NULL) {
         const size_t idAux = qAuxProfileDbr->getId(queryKey);
         if (idAux == DB_ENTRY_NOT_FOUND) {
@@ -53,7 +52,7 @@ static bool fillAuxTable(std::vector<int8_t> &table, const Sequence &qSeq, DBKey
         memcpy(table.data(), seqAux->getAlignmentProfile(), table.size());
         return true;
     }
-    for (int j = 0; j < AUX_STATE_CNT; ++j) {
+    for (int j = 0; j < auxStates; ++j) {
         for (int i = 0; i < qSeq.L; ++i) {
             table[(size_t)j * qSeq.L + i] = subMatAux->subMatrix[j][qSeq.numSequenceAux[i]];
         }
@@ -97,12 +96,21 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                             << " for the GPU prefilter on packed two-alphabet databases\n";
         EXIT(EXIT_FAILURE);
     }
+    const Sequence::SeqAuxInfo *auxInfo = Sequence::getAuxInfo(tdbr->getDbtype());
+    const int auxStates = GPUSharedMemory::AUX_PROFILE_ROWS;
+    if (packedTarget && auxInfo != NULL && auxInfo->auxAlphabetSize != (unsigned int) auxStates) {
+        Debug(Debug::ERROR) << "The GPU prefilter supports packed two-alphabet databases with " << auxStates
+                            << " aux states only, not " << auxInfo->auxAlphabetSize << "\n";
+        EXIT(EXIT_FAILURE);
+    }
     const bool haveAuxQuery =
         packedTarget && (subMatAux != NULL) && (qSeq.numSequenceAux != NULL || qAuxProfileDbr != NULL);
     if (packedTarget && subMatAux != NULL && haveAuxQuery == false) {
         Debug(Debug::WARNING) << "GPU prefilter scores the primary alphabet only: the query DB has no aux channel\n";
     }
-    const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Parameters::AUX_RESCORE_TOP_N) : par.maxResListLen;
+    // a packed DB is searched in batches, so keep the per-query result list no larger than the DB
+    const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Parameters::AUX_RESCORE_TOP_N)
+                                     : (packedTarget ? std::min(tdbr->getSize(), par.maxResListLen) : par.maxResListLen);
     Sequence *seqAux = (qAuxProfileDbr != NULL)
         ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
         : NULL;
@@ -280,11 +288,11 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         if (packedTarget) {
             const size_t slot = batchKey.size() - 1;
             std::vector<int8_t> &profileAux = batchProfileAux[slot];
-            if (haveAuxQuery && fillAuxTable(profileAux, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, 0) == false) {
+            if (haveAuxQuery && fillAuxTable(profileAux, auxStates, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, 0) == false) {
                 Debug(Debug::WARNING) << "No matching aux-channel profile for query " << queryKey
                                       << "; scoring its aux channel as 0\n";
             } else if (haveAuxQuery == false) {
-                profileAux.assign((size_t)AUX_STATE_CNT * qSeq.L, 0);
+                profileAux.assign((size_t)auxStates * qSeq.L, 0);
             }
             batchProfile[slot].assign(profile, profile + (size_t)subMat->alphabetSize * qSeq.L);
             batchPssm.emplace_back(batchProfile[slot].data());
@@ -320,7 +328,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     memcpy(layout->getQueryPtr(), qSeq.numSequence, qSeq.L);
                     memcpy(layout->getProfilePtr(), profile, subMat->alphabetSize * qSeq.L);
                     if (packedTarget) {
-                        memcpy(layout->getProfileAuxPtr(), batchPssmAux[0], GPUSharedMemory::AUX_PROFILE_ROWS * qSeq.L);
+                        memcpy(layout->getProfileAuxPtr(), batchPssmAux[0], auxStates * qSeq.L);
                         layout->topNSize = (int)topN;
                         layout->maskLetter = (char)xPrimary;
                         layout->maskThreshold = maskThreshold;
@@ -454,7 +462,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
 }
 #endif
 
-static int scoreAuxOnDiagonal(const std::vector<int8_t> &auxTable, int qLen,
+static int scoreAuxOnDiagonal(const std::vector<int8_t> &auxTable, int auxStates, int qLen,
                               const unsigned char *tAux, int tLen, int diagonal) {
     if (qLen <= 0 || tLen <= 0) {
         return 0;
@@ -469,7 +477,7 @@ static int scoreAuxOnDiagonal(const std::vector<int8_t> &auxTable, int qLen,
     int maxAux = 0;
     for (int k = 0; k < cells; k++) {
         const unsigned char state = tAux[s + k];
-        segScore += (state < AUX_STATE_CNT) ? auxTable[(size_t)state * qLen + (q + k)] : 0;
+        segScore += (state < auxStates) ? auxTable[(size_t)state * qLen + (q + k)] : 0;
         if (segScore < 0) {
             segScore = 0;
         }
@@ -497,8 +505,9 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
     // channel too, or for profile queries come with an aux-channel profile.
     const bool queryHasAux = (Sequence::getAuxInfo(querySeqType) != NULL)
                              && (Sequence::getAuxInfo(querySeqType)->auxRemap != NULL);
-    const bool targetHasAux = (Sequence::getAuxInfo(targetSeqType) != NULL)
-                              && (Sequence::getAuxInfo(targetSeqType)->auxRemap != NULL);
+    const Sequence::SeqAuxInfo *auxInfoTarget = Sequence::getAuxInfo(targetSeqType);
+    const bool targetHasAux = (auxInfoTarget != NULL) && (auxInfoTarget->auxRemap != NULL);
+    const int auxStates = targetHasAux ? (int) auxInfoTarget->auxAlphabetSize : 0;
     const bool isProfileQuery = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
     const bool useAux = (subMatAux != NULL) && targetHasAux && (alignmentMode == 0)
                          && (isProfileQuery ? (qAuxProfileDbr != NULL) : queryHasAux);
@@ -556,7 +565,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
             qSeq.mapSequence(id, queryKey, querySeqData, querySeqLen);
             // as on the GPU, only the targets are masked
             if (useAux) {
-                haveAuxTable = fillAuxTable(auxTable, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, thread_idx);
+                haveAuxTable = fillAuxTable(auxTable, auxStates, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, thread_idx);
                 if (haveAuxTable == false && thread_idx == 0) {
                     Debug(Debug::WARNING) << "No matching aux-channel profile for query " << queryKey
                                           << "; scoring its aux channel as 0\n";
@@ -709,7 +718,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                         continue;
                     }
                     const int diagonal = (int)(short)shortResults[i].diagonal;
-                    shortResults[i].prefScore += scoreAuxOnDiagonal(auxTable, qSeq.L, tSeq.numSequenceAux, tSeq.L, diagonal);
+                    shortResults[i].prefScore += scoreAuxOnDiagonal(auxTable, auxStates, qSeq.L, tSeq.numSequenceAux, tSeq.L, diagonal);
                 }
 #pragma omp barrier
                 // now apply --min-ungapped-score to the combined score (identity hits are always
@@ -828,26 +837,14 @@ int prefilterInternal(int argc, const char **argv, const Command &command, int m
         Debug(Debug::INFO) << "aux channel disabled; scoring the primary alphabet only\n";
     }
     BaseMatrix *subMatAux = NULL;
+    DBReader<DBKeyType> *qAuxProfileDbr = NULL;
     if (packedTarget) {
         if (auxInfoTarget == NULL || auxInfoTarget->auxMatData == NULL) {
             Debug(Debug::ERROR) << "Cannot find the auxiliary substitution matrix for the prefilter\n";
             EXIT(EXIT_FAILURE);
         }
-        std::string matName("aux.out");
-        std::string matData(reinterpret_cast<const char*>(auxInfoTarget->auxMatData), auxInfoTarget->auxMatDataLen);
-        char *serialized = BaseMatrix::serialize(matName, matData);
-        subMatAux = new SubstitutionMatrix(serialized, 2.0, -0.2f);
-        free(serialized);
-    }
-
-    DBReader<DBKeyType> *qAuxProfileDbr = NULL;
-    const std::string auxProfileDB = par.db1 + Sequence::auxProfileSuffix;
-    if (subMatAux != NULL && Parameters::isEqualDbtype(qdbr->getDbtype(), Parameters::DBTYPE_HMM_PROFILE)
-        && Sequence::auxProfileSuffix.empty() == false && FileUtil::fileExists((auxProfileDB + ".dbtype").c_str())) {
-        qAuxProfileDbr = new DBReader<DBKeyType>(auxProfileDB.c_str(), (auxProfileDB + ".index").c_str(), par.threads,
-                                                  DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-        qAuxProfileDbr->open(DBReader<DBKeyType>::NOSORT);
-        Debug(Debug::INFO) << "Using aux-channel query profile " << auxProfileDB << "\n";
+        subMatAux = Sequence::getAuxSubMat(*auxInfoTarget, 2.0, -0.2f);
+        qAuxProfileDbr = Prefiltering::openAuxProfileDb(par.db1, qdbr->getDbtype(), par.threads);
     }
 
     QueryMatcherTaxonomyHook * taxonomyHook = NULL;

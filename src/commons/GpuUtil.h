@@ -61,7 +61,7 @@ struct GPUSharedMemory {
     static std::string getShmHash(const std::string& db);
 
     // Allocate and initialize shared memory
-    static GPUSharedMemory* alloc(const std::string& name, unsigned int maxSeqLen, unsigned int maxResListLen);
+    static GPUSharedMemory* alloc(const std::string& name, unsigned int maxSeqLen, unsigned int maxResListLen, bool packedDb = false);
 
     // Deallocate shared memory
     static void dealloc(GPUSharedMemory* layout, const std::string& name);

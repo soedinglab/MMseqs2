@@ -550,6 +550,8 @@ public:
                                  unsigned int matDataLen,
                                  unsigned int auxAlphabetSize);
     static const SeqAuxInfo* getAuxInfo(int seqType);
+    // substitution matrix of the aux channel, from the matrix data passed to registerAuxSplit
+    static BaseMatrix *getAuxSubMat(const SeqAuxInfo &info, float bitFactor, float scoreBias);
 
     // Per-instance remap pointers (NULL if no remap active)
     const unsigned char *activePrimaryRemap;
