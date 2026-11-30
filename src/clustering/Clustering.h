@@ -32,6 +32,8 @@ private:
     size_t *sourceOffsets;
     DBKeyType **sourceLookupTable;
     DBKeyType *sourceList;
+    // backing buffer of the unserialized set-level seqDbr; must outlive seqDbr
+    char *setIndexData;
 
     //values for affinity clustering
     unsigned int maxIteration;

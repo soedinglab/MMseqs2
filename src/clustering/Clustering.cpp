@@ -13,6 +13,7 @@ Clustering::Clustering(const std::string &seqDB, const std::string &seqDBIndex,
                        const std::string &outDB, const std::string &outDBIndex,
                        const std::string &sequenceWeightFile,
                        unsigned int maxIteration, int similarityScoreType, int threads, int compressed, bool needSET) : needSET(needSET),
+                                                               setIndexData(NULL),
                                                                maxIteration(maxIteration),
                                                                similarityScoreType(similarityScoreType),
                                                                threads(threads),
@@ -112,7 +113,7 @@ Clustering::Clustering(const std::string &seqDB, const std::string &seqDBIndex,
                 }
                 sourceOffsetsDecrease[setkey]--;
             }
-            char* data = (char*)malloc(
+            setIndexData = (char*)malloc(
                 sizeof(size_t) +
                 sizeof(size_t) +
                 sizeof(DBKeyType) +
@@ -132,7 +133,7 @@ Clustering::Clustering(const std::string &seqDB, const std::string &seqDBIndex,
                 n++;
             }
 
-            char* p = data;
+            char* p = setIndexData;
             *((size_t*)p) = seqnum;
             p += sizeof(size_t);
             *((size_t*)p) = 0;
@@ -151,12 +152,15 @@ Clustering::Clustering(const std::string &seqDB, const std::string &seqDBIndex,
                 );
             }
             p += sizeof(DBReader<DBKeyType>::Index) * seqnum;
-            seqDbr = DBReader<DBKeyType>::unserialize(data, threads);
+            // the sequence-level reader from above was never opened in this branch
+            delete seqDbr;
+            seqDbr = DBReader<DBKeyType>::unserialize(setIndexData, threads);
             seqDbr->open(DBReader<DBKeyType>::SORT_BY_LENGTH);
             for (auto* ptr : indexStorage) {
                 delete ptr;
             }
             delete[] sourceOffsetsDecrease;
+            originalseqDbr->close();
             delete originalseqDbr;
         }
     }
@@ -172,6 +176,7 @@ Clustering::~Clustering() {
         delete[] sourceOffsets;
         delete[] sourceList;
         delete[] sourceLookupTable;
+        free(setIndexData);
     }
 }
 
