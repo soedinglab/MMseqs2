@@ -143,6 +143,7 @@ public:
     static const int FORMAT_ALIGNMENT_BLAST_WITH_LEN = 2;
     static const int FORMAT_ALIGNMENT_HTML = 3;
     static const int FORMAT_ALIGNMENT_BLAST_TAB_WITH_HEADERS = 4;
+    static const int FORMAT_ALIGNMENT_BLAST_TAB_AS_PARQUET = 5;
 
     // result2msa
     static const int FORMAT_MSA_CA3M = 0;
@@ -621,6 +622,14 @@ public:
 
     // convert2fasta
     bool useHeaderFile;
+
+    // convert2parquet
+    int parquetSortMode;
+    int parquetCompression;
+    int parquetCompressionLevel;
+    size_t parquetRowGroupSize;
+    std::string parquetSchema;
+    std::string lookupDb;
     int writeLookup;
 
     // result2flat
@@ -1023,6 +1032,14 @@ public:
     // convert2fasta
     PARAMETER(PARAM_USE_HEADER_FILE)
 
+    // convert2parquet
+    PARAMETER(PARAM_PARQUET_SORT_MODE)
+    PARAMETER(PARAM_PARQUET_COMPRESSION)
+    PARAMETER(PARAM_PARQUET_COMPRESSION_LEVEL)
+    PARAMETER(PARAM_PARQUET_ROW_GROUP_SIZE)
+    PARAMETER(PARAM_PARQUET_SCHEMA)
+    PARAMETER(PARAM_LOOKUP_DB)
+
     // setextendedbtype
     PARAMETER(PARAM_EXTENDED_DBTYPE)
 
@@ -1245,6 +1262,7 @@ public:
     std::vector<MMseqsParameter*> createdb;
     std::vector<MMseqsParameter*> makepaddedseqdb;
     std::vector<MMseqsParameter*> convert2fasta;
+    std::vector<MMseqsParameter*> convert2parquet;
     std::vector<MMseqsParameter*> result2flat;
     std::vector<MMseqsParameter*> result2repseq;
     std::vector<MMseqsParameter*> pickrepprofile;
