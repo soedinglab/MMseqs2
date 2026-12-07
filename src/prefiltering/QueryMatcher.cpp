@@ -3,6 +3,7 @@
 #include "QueryMatcher.h"
 #include "FastSort.h"
 #include "Util.h"
+#include "Debug.h"
 
 #define FE_1(WHAT, X) WHAT(X)
 #define FE_2(WHAT, X, ...) WHAT(X)FE_1(WHAT, __VA_ARGS__)
@@ -550,6 +551,13 @@ size_t QueryMatcher::findDuplicates(IndexEntryLocal **hitsByIndex,
 size_t QueryMatcher::findDuplicatesAndMergeScores(IndexEntryLocal **hitsByIndex,
                                                   CounterResult *output, size_t outputSize, size_t prevCount,
                                                   unsigned short indexFrom, unsigned short indexTo) {
+    // the in-place merge keeps every hit only if output has room for one entry per target
+    // and one scratch entry, with a smaller buffer it would drop hits without a message
+    if (outputSize <= dbSize) {
+        Debug(Debug::ERROR) << "findDuplicatesAndMergeScores needs an output buffer larger than the number of targets ("
+                            << outputSize << " entries, " << dbSize << " targets)\n";
+        EXIT(EXIT_FAILURE);
+    }
     size_t localResultSize = 0;
 #define COUNT_CASE(x) case x: localResultSize += cachedOperation##x->findDuplicatesAndMergeScores(hitsByIndex, output, outputSize, prevCount, indexFrom, indexTo); break;
     switch (activeCounter){
