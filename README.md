@@ -157,3 +157,7 @@ MMseqs2 exists thanks to all the people who contribute.
 <a href="https://github.com/soedinglab/mmseqs2/graphs/contributors">
   <img src="https://contributors-img.firebaseapp.com/image?repo=soedinglab/mmseqs2" />
 </a>
+
+## Related MCP server
+
+- [UniProt Protein Biology MCP](https://mcpstamp.com/free-servers/uniprot-protein-biology-mcp/) fetches protein sequences, functional annotations, and gene ontology terms with zero API keys.
