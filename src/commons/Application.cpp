@@ -197,13 +197,14 @@ int main(int argc, const char **argv) {
 
     setenv("MMSEQS", argv[0], true);
 
-    const Command *c = NULL;
-
+    // Called by util/bash-completion.sh on <Tab>: prints module names, or the parameters of the module.
     if (strcmp(argv[1], "shellcompletion") == 0) {
         return shellcompletion(argc - 2, argv + 2);
     }
 
-    if ((c = getCommandByName(argv[1])) == NULL) {
+    // Unknown module: print the help, suggest the closest command and exit with an error.
+    const Command *c = getCommandByName(argv[1]);
+    if (c == NULL) {
         printUsage(true);
         Debug(Debug::INFO) << "\nInvalid Command: " << argv[1] << "\n";
 
