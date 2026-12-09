@@ -196,12 +196,14 @@ int main(int argc, const char **argv) {
     FileUtil::fixRlimitNoFile();
 
     setenv("MMSEQS", argv[0], true);
+
     const Command *c = NULL;
-    if (strncmp(argv[1], "shellcompletion", strlen("shellcompletion")) == 0) {
+
+    if (strcmp(argv[1], "shellcompletion") == 0) {
         return shellcompletion(argc - 2, argv + 2);
-    } else if ((c = getCommandByName(argv[1])) != NULL) {
-        EXIT(runCommand(c, argc - 2, argv + 2));
-    } else {
+    }
+
+    if ((c = getCommandByName(argv[1])) == NULL) {
         printUsage(true);
         Debug(Debug::INFO) << "\nInvalid Command: " << argv[1] << "\n";
 
@@ -239,5 +241,5 @@ int main(int argc, const char **argv) {
         return EXIT_FAILURE;
     }
 
-    return EXIT_SUCCESS;
+    EXIT(runCommand(c, argc - 2, argv + 2));
 }
