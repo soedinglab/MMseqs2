@@ -10,120 +10,76 @@
 
 class ParquetDBWriter : public MemoryTracker{
 public:
-    // column codes for raw database export; start at 1000 so they never collide with Parameters::OUTFMT_*
-    enum DbField {
-        DBFIELD_KEY = 1000,
-        DBFIELD_SEQUENCE,
-        DBFIELD_POSITION,
-        DBFIELD_PROFILE_AA,                                   
-        DBFIELD_QUERY_RESIDUE = DBFIELD_PROFILE_AA + 20,
-        DBFIELD_CONSENSUS_RESIDUE,
-        DBFIELD_NEFF,
-        DBFIELD_GAP_DEL,
-        DBFIELD_GAP_INS,
-        DBFIELD_QUERY,
-        DBFIELD_TARGET,
-        DBFIELD_SCORE,
-        DBFIELD_SEQID,
-        DBFIELD_EVALUE,
-        DBFIELD_QSTART,
-        DBFIELD_QEND,
-        DBFIELD_QLEN,
-        DBFIELD_TSTART,
-        DBFIELD_TEND,
-        DBFIELD_TLEN,
-        DBFIELD_QORFSTART,
-        DBFIELD_QORFEND,
-        DBFIELD_TORFSTART,
-        DBFIELD_TORFEND,
-        DBFIELD_BACKTRACE,
-        DBFIELD_REPRESENTATIVE,
-        DBFIELD_MEMBER,
-        DBFIELD_PREFSCORE,
-        DBFIELD_DIAGONAL,
-        DBFIELD_TAXID,
-        DBFIELD_RANK,
-        DBFIELD_NAME,
-        DBFIELD_RANKS,
-        DBFIELD_LINEAGE,
-        DBFIELD_BLOB,
-        DBFIELD_MSA,
-        DBFIELD_DATA,
-        DBFIELD_TAX_NUM_SEQS,       
-        DBFIELD_TAX_ASSIGNED_SEQS,  
-        DBFIELD_TAX_AGREE_SEQS,     
-        DBFIELD_TAX_SUPPORT,       
-        DBFIELD_ACCESSION,          
-        DBFIELD_FILE_NUMBER         
+    // optional columns of a line based DB, detected from its data (detectLineLayout)
+    enum LayoutOptional {
+        OPT_NONE         = 0,
+        OPT_ORF          = 1,   // alignment: qOrfStart, qOrfEnd, tOrfStart, tOrfEnd
+        OPT_BACKTRACE    = 2,   // alignment: backtrace
+        OPT_TAX          = 4,   // alignment: taxid, rank, name appended by addtaxonomy
+        OPT_TAX_RANKS    = 8,   // taxonomy (or OPT_TAX): ranks
+        OPT_TAX_LINEAGE  = 16,  // taxonomy (or OPT_TAX): lineage
+        OPT_TAX_AGGREGATE = 32  // taxonomy: num_seqs, assigned_seqs, agree_seqs, support (aggregatetax)
+    };
+    struct LineLayout {
+        unsigned int optional;
+        size_t extraColumns;
+        LineLayout() : optional(OPT_NONE), extraColumns(0) {}
     };
 
-    enum DbFieldOptional {
-        DBOPT_NONE        = 0,
-        DBOPT_ORF         = 1,  
-        DBOPT_BACKTRACE   = 2,  
-        DBOPT_TAX_RANKS   = 4,  
-        DBOPT_TAX_LINEAGE = 8,  
-        DBOPT_TAX_AGGREGATE = 16 
-    };
-
+    // createtsv and convertalis use SORT_MODE_AUTO: keyorder if the DB fits into half of the
+    // available memory, else spillsort; SORT_MODE_LINEAR is only reachable from code
     enum SortMode {
-        SORT_MODE_AUTO = 0,      
-        SORT_MODE_LINEAR = 1,    
-        SORT_MODE_KEYORDER = 2,  
-        SORT_MODE_SPILLSORT = 3  
+        SORT_MODE_AUTO = 0,
+        SORT_MODE_LINEAR = 1,
+        SORT_MODE_KEYORDER = 2,
+        SORT_MODE_SPILLSORT = 3
     };
 
-    enum ColumnType { COL_INT8, COL_UINT8, COL_INT16, COL_INT32, COL_INT64, COL_FLOAT, COL_DOUBLE, COL_STRING, COL_BINARY };
+    enum ColumnType { COL_INT8, COL_UINT8, COL_INT16, COL_INT32, COL_INT64, COL_FLOAT, COL_DOUBLE, COL_STRING };
     struct ColumnSpec {
         std::string name;
         ColumnType type;
     };
-    static bool parseSchema(const std::string& text, std::vector<ColumnSpec>& columns, std::string& error);
-    static ColumnSpec fieldSpec(const int field);
     static const char* columnTypeName(const ColumnType type);
+    static bool isLineBased(const int dbtype);
+    static std::vector<ColumnSpec> dbTypeColumns(const int dbtype, const LineLayout& layout);
+    static LineLayout detectLineLayout(DBReader<DBKeyType>& reader, const int thread_idx = 0);
 
-    void initFromSchema(const char* resultFile, const int dbtype, const unsigned int optional,
-                        const std::vector<ColumnSpec>& schemaColumns);
     struct WriterOptions {
         int compression = CARQUET_COMPRESSION_ZSTD;
         int compressionLevel = 3;
         size_t rowGroupSize = 128 * 1024 * 1024;
     };
-
     static WriterOptions writerOptionsFromParameters(const Parameters& par);
+    void setWriterOptions(const WriterOptions& options);
+
     struct ConvertHooks {
-        // <output> or <output>/part-NNNNN.parquet
         std::function<std::vector<std::string>(size_t files)> partNames;
         std::function<void(ParquetDBWriter& writer, const std::string& file)> openPart;
         std::function<void(ParquetDBWriter& writer, DBKeyType key, char* data, size_t len, unsigned int thread_idx)> writeEntry;
         size_t minFiles;
         ConvertHooks() : minFiles(0) {}
     };
-    static void writeDbAsParquet(DBReader<DBKeyType>& reader, const std::string& output, const int sortMode,
-                                 const int threads, const WriterOptions& options, DBReader<DBKeyType>* lookupReader,
-                                 const std::vector<ColumnSpec>& schemaColumns = std::vector<ColumnSpec>(),
-                                 const ConvertHooks& hooks = ConvertHooks());
-    static bool isSupportedDbType(const int dbtype);
-    static std::string lookupParquetName(const std::string& output, const bool multiFile);
-    static std::string emptyParquetName(const std::string& output, const bool multiFile);
-    static constexpr const char* DBTYPE_METADATA_KEY = "mmseqs.dbtype";
+    static void writeDbAsParquet(DBReader<DBKeyType>& reader, const int sortMode, const int threads,
+                                 const WriterOptions& options, const ConvertHooks& hooks);
+    static std::vector<std::string> directoryPartNames(const std::string& dir, const size_t files);
     static void removeNumberedParquet(const std::string& dir, const std::string& prefix);
-    void setWriterOptions(const WriterOptions& options);
-    void writeEntry(const DBKeyType key, const char* data, const size_t len);
+    static constexpr const char* DBTYPE_METADATA_KEY = "mmseqs.dbtype";
 
-    void init(const char* resultFile,const std::vector<int>& outcodes);
-    void initFromDbType(const char* resultFile, const int dbtype, const unsigned int optional = DBOPT_NONE);
-    void initFromFields(const char* resultFile, const std::vector<int>& fieldList);
-    static std::vector<int> dbTypeToFields(const int dbtype, const unsigned int optional);
-    static unsigned int detectOptionalColumns(DBReader<DBKeyType>& reader, const int thread_idx = 0);
+    void init(const char* resultFile, const std::vector<int>& outcodes);
+    void init(const char* resultFile, const std::vector<ColumnSpec>& specs);
+    void setDbtype(const int dbtype) { this->dbtype = dbtype; }
     ~ParquetDBWriter();
     void checkStatus(const std::string& message);
     void writeCell(const char* s, const size_t n, const int record_num);
     void writeCell(const std::string& record_value, const int record_num);
-    void writeCell(const double& record_value, const int record_num); 
+    void writeCell(const double& record_value, const int record_num);
     void writeCell(const int& record_value, const int record_num);
-    void writeCell(const int64_t& record_value, const int record_num); 
+    void writeCell(const int64_t& record_value, const int record_num);
     void writeCell(const float& record_value, const int record_num);
+    void writeField(const int column, const char* s, const size_t n);
+    void writeFields(const char* start, const char* end, const int firstColumn, const DBKeyType key);
+    void writeEntry(const std::string& entryName, const char* data, const size_t len);
     void addSeqBasedOnAln(const int record_num, const char *seq, unsigned int offset,
                         const std::string &bt, bool reverse, bool isReverseStrand,
                         bool translateSequence, const TranslateNucl &translateNucl);
@@ -201,29 +157,10 @@ private:
     WriterOptions writerOptions;
     std::vector<std::string> columnNames;
     std::vector<ColumnType> columnTypes;
-    int nativeColumns = 0;
-    std::vector<int> projection;
-    bool parseLines = false;
     DBKeyType currentKey = 0;
 
-    template <typename T> void put(const int nativeColumn, const T& value) {
-        const int column = projection[nativeColumn];
-        if (column >= 0) {
-            writeCell(value, column);
-        }
-    }
-    void put(const int nativeColumn, const char* s, const size_t n) {
-        const int column = projection[nativeColumn];
-        if (column >= 0) {
-            writeCell(s, n, column);
-        }
-    }
-    void initFromSpecs(const char* resultFile, const std::vector<ColumnSpec>& specs);
-    void setIdentityProjection(const size_t columns);
     void addSpecColumn(const ColumnSpec& spec);
-    void writeField(const int column, const char* s, const size_t n);
-    static unsigned int detectTaxonomyColumns(const char* entry);
-
+    static unsigned int detectTaxonomyColumns(const char* entry, size_t& extraColumns);
     static ColumnSpec outcodeSpec(const int outcode);
     void addColumn(const char* name, carquet_physical_type type, const carquet_logical_type_t* logical);
     void openWriter(const char* resultFile);

@@ -6,6 +6,7 @@
 #include "ParquetDBWriter.h"
 #include "FileUtil.h"
 #include "Sequence.h"
+#include "Matcher.h"
 
 #include <fast_float/fast_float.h>
 #include <algorithm>
@@ -24,8 +25,6 @@
 
 
 #include <carquet/include/carquet/carquet.h>
-#define ZSTD_STATIC_LINKING_ONLY
-#include <zstd.h>
 
 
 void ParquetDBWriter::checkStatus(const std::string& message){
@@ -46,34 +45,10 @@ void ParquetDBWriter::init(const char* resultFile,const std::vector<int>& outcod
     for (size_t i = 0; i < outcodes.size(); i++){
         specs.push_back(outcodeSpec(outcodes[i]));
     }
-    setIdentityProjection(outcodes.size());
-    initFromSpecs(resultFile, specs);
+    init(resultFile, specs);
 };
 
-// all native columns are written, in DB order
-void ParquetDBWriter::setIdentityProjection(const size_t columns){
-    nativeColumns = static_cast<int>(columns);
-    projection.resize(columns);
-    for (size_t i = 0; i < columns; i++) {
-        projection[i] = static_cast<int>(i);
-    }
-}
-
-void ParquetDBWriter::initFromDbType(const char* resultFile, const int dbtype, const unsigned int optional){
-    this->dbtype = dbtype;
-    initFromFields(resultFile, dbTypeToFields(dbtype, optional));
-}
-
-void ParquetDBWriter::initFromFields(const char* resultFile, const std::vector<int>& fieldList){
-    std::vector<ColumnSpec> specs;
-    for (size_t i = 0; i < fieldList.size(); i++){
-        specs.push_back(fieldSpec(fieldList[i]));
-    }
-    setIdentityProjection(fieldList.size());
-    initFromSpecs(resultFile, specs);
-}
-
-void ParquetDBWriter::initFromSpecs(const char* resultFile, const std::vector<ColumnSpec>& specs){
+void ParquetDBWriter::init(const char* resultFile, const std::vector<ColumnSpec>& specs){
     carquet_error_t err = CARQUET_ERROR_INIT;
     schema = carquet_schema_create(&err);
     if (!schema) {
@@ -91,55 +66,6 @@ void ParquetDBWriter::initFromSpecs(const char* resultFile, const std::vector<Co
     openWriter(resultFile);
 }
 
-unsigned int ParquetDBWriter::detectOptionalColumns(DBReader<DBKeyType>& reader, const int thread_idx){
-    if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_TAXONOMICAL_RESULT)) {
-        // the first classified entry tells the columns apart; unclassified ones have empty optional fields
-        unsigned int fallback = DBOPT_NONE;
-        bool found = false;
-        for (size_t id = 0; id < reader.getSize(); id++) {
-            const char* data = reader.getData(id, thread_idx);
-            if (data == NULL || *data == '\0') {
-                continue;
-            }
-            if (found == false) {
-                fallback = detectTaxonomyColumns(data);
-                found = true;
-            }
-            if (Util::fast_atoi<int>(data) != 0) {
-                return detectTaxonomyColumns(data);
-            }
-        }
-        return fallback;
-    }
-    if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_ALIGNMENT_RES) == false) {
-        return DBOPT_NONE;
-    }
-    const char* words[Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT + 1];
-    for (size_t id = 0; id < reader.getSize(); id++) {
-        const char* data = reader.getData(id, thread_idx);
-        if (data == NULL || *data == '\0') {
-            // queries without hits have empty entries, check the next one
-            continue;
-        }
-        const size_t columns = Util::getFieldsOfLine(data, words, Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT + 1);
-        switch (columns) {
-            case Matcher::ALN_RES_WITHOUT_BT_COL_CNT:
-                return DBOPT_NONE;
-            case Matcher::ALN_RES_WITH_BT_COL_CNT:
-                return DBOPT_BACKTRACE;
-            case Matcher::ALN_RES_WITH_ORF_POS_WITHOUT_BT_COL_CNT:
-                return DBOPT_ORF;
-            case Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT:
-                return DBOPT_ORF | DBOPT_BACKTRACE;
-            default:
-                Debug(Debug::ERROR) << "Unexpected number of alignment columns: " << columns << "\n";
-                EXIT(EXIT_FAILURE);
-        }
-    }
-    // all entries are empty, no optional columns to write
-    return DBOPT_NONE;
-}
-
 void ParquetDBWriter::openWriter(const char* resultFile){
     carquet_writer_options_t opts;
     carquet_writer_options_init(&opts);
@@ -147,9 +73,6 @@ void ParquetDBWriter::openWriter(const char* resultFile){
     opts.compression_level = writerOptions.compressionLevel;
     opts.row_group_size = static_cast<int64_t>(writerOptions.rowGroupSize);
     opts.page_size = 1024 * 1024;
-    // at most 20000 rows per page (as Arrow/parquet-cpp): reading a row range starts decoding at the start of its
-    // page (offset index), so small pages make key lookups and short ranges cheap (1 MB pages hold up to 262144
-    // int32 values)
     opts.max_rows_per_page = 20000;
     opts.write_statistics = true;
     opts.write_crc = true;
@@ -188,131 +111,89 @@ void ParquetDBWriter::openWriter(const char* resultFile){
     }
 }
 
-std::vector<int> ParquetDBWriter::dbTypeToFields(const int dbtype, const unsigned int optional){
-    std::vector<int> f;
-    const int type = dbtype & Parameters::DBTYPE_MASK;
-    switch (type) {
+bool ParquetDBWriter::isLineBased(const int dbtype){
+    switch (dbtype & Parameters::DBTYPE_MASK) {
+        case Parameters::DBTYPE_ALIGNMENT_RES:
+        case Parameters::DBTYPE_CLUSTER_RES:
+        case Parameters::DBTYPE_PREFILTER_RES:
+        case Parameters::DBTYPE_PREFILTER_REV_RES:
+        case Parameters::DBTYPE_TAXONOMICAL_RESULT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::vector<ParquetDBWriter::ColumnSpec> ParquetDBWriter::dbTypeColumns(const int dbtype, const LineLayout& layout){
+    std::vector<ColumnSpec> c;
+    const unsigned int optional = layout.optional;
+    switch (dbtype & Parameters::DBTYPE_MASK) {
         case Parameters::DBTYPE_AMINO_ACIDS:
         case Parameters::DBTYPE_NUCLEOTIDES:
-            f = {DBFIELD_KEY, DBFIELD_SEQUENCE};
+            c = {{"query", COL_STRING}, {"sequence", COL_STRING}};
             break;
-        case Parameters::DBTYPE_HMM_PROFILE:
-            f = {DBFIELD_KEY, DBFIELD_POSITION};
-            for (int aa = 0; aa < 20; aa++){
-                f.push_back(DBFIELD_PROFILE_AA + aa);
+        case Parameters::DBTYPE_HMM_PROFILE: {
+            static const char* aaNames[20] = {"A","C","D","E","F","G","H","I","K","L",
+                                              "M","N","P","Q","R","S","T","V","W","Y"};
+            c = {{"query", COL_STRING}, {"position", COL_INT32}};
+            for (size_t aa = 0; aa < 20; aa++) {
+                c.push_back(ColumnSpec{aaNames[aa], COL_INT8});
             }
-            f.insert(f.end(), {DBFIELD_QUERY_RESIDUE, DBFIELD_CONSENSUS_RESIDUE, DBFIELD_NEFF,
-                               DBFIELD_GAP_DEL, DBFIELD_GAP_INS});
+            c.insert(c.end(), {{"query_residue", COL_UINT8}, {"consensus_residue", COL_UINT8}, {"neff", COL_UINT8},
+                               {"gap_del", COL_UINT8}, {"gap_ins", COL_UINT8}});
+            break;
+        }
+        case Parameters::DBTYPE_MSA_DB:
+            c = {{"query", COL_STRING}, {"msa", COL_STRING}};
             break;
         case Parameters::DBTYPE_ALIGNMENT_RES:
-            f = {DBFIELD_QUERY, DBFIELD_TARGET, DBFIELD_SCORE, DBFIELD_SEQID, DBFIELD_EVALUE,
-                 DBFIELD_QSTART, DBFIELD_QEND, DBFIELD_QLEN, DBFIELD_TSTART, DBFIELD_TEND, DBFIELD_TLEN};
-            if (optional & DBOPT_ORF){
-                f.insert(f.end(), {DBFIELD_QORFSTART, DBFIELD_QORFEND, DBFIELD_TORFSTART, DBFIELD_TORFEND});
+            c = {{"query", COL_INT64}, {"target", COL_INT64}, {"score", COL_INT32}, {"seqId", COL_FLOAT},
+                 {"evalue", COL_DOUBLE}, {"qStart", COL_INT32}, {"qEnd", COL_INT32}, {"qLen", COL_INT32},
+                 {"tStart", COL_INT32}, {"tEnd", COL_INT32}, {"tLen", COL_INT32}};
+            if (optional & OPT_ORF) {
+                c.insert(c.end(), {{"qOrfStart", COL_INT32}, {"qOrfEnd", COL_INT32},
+                                   {"tOrfStart", COL_INT32}, {"tOrfEnd", COL_INT32}});
             }
-            if (optional & DBOPT_BACKTRACE){
-                f.push_back(DBFIELD_BACKTRACE);
+            if (optional & OPT_BACKTRACE) {
+                c.push_back(ColumnSpec{"backtrace", COL_STRING});
+            }
+            if (optional & OPT_TAX) {
+                c.insert(c.end(), {{"taxid", COL_INT32}, {"rank", COL_STRING}, {"name", COL_STRING}});
             }
             break;
         case Parameters::DBTYPE_CLUSTER_RES:
-            f = {DBFIELD_REPRESENTATIVE, DBFIELD_MEMBER};
+            c = {{"representative", COL_INT64}, {"member", COL_INT64}};
             break;
         case Parameters::DBTYPE_PREFILTER_RES:
         case Parameters::DBTYPE_PREFILTER_REV_RES:
-            f = {DBFIELD_QUERY, DBFIELD_TARGET, DBFIELD_PREFSCORE, DBFIELD_DIAGONAL};
+            c = {{"query", COL_INT64}, {"target", COL_INT64}, {"prefScore", COL_INT32}, {"diagonal", COL_INT16}};
             break;
         case Parameters::DBTYPE_TAXONOMICAL_RESULT:
-            f = {DBFIELD_QUERY, DBFIELD_TAXID, DBFIELD_RANK, DBFIELD_NAME};
-            if (optional & DBOPT_TAX_AGGREGATE){
-                f.insert(f.end(), {DBFIELD_TAX_NUM_SEQS, DBFIELD_TAX_ASSIGNED_SEQS, DBFIELD_TAX_AGREE_SEQS, DBFIELD_TAX_SUPPORT});
+            c = {{"query", COL_INT64}, {"taxid", COL_INT32}, {"rank", COL_STRING}, {"name", COL_STRING}};
+            if (optional & OPT_TAX_AGGREGATE) {
+                c.insert(c.end(), {{"num_seqs", COL_INT32}, {"assigned_seqs", COL_INT32},
+                                   {"agree_seqs", COL_INT32}, {"support", COL_FLOAT}});
             }
-            if (optional & DBOPT_TAX_RANKS){
-                f.push_back(DBFIELD_RANKS);
-            }
-            if (optional & DBOPT_TAX_LINEAGE){
-                f.push_back(DBFIELD_LINEAGE);
-            }
-            break;
-        case Parameters::DBTYPE_INDEX_DB:
-            f = {DBFIELD_KEY, DBFIELD_BLOB};
-            break;
-        case Parameters::DBTYPE_CA3M_DB:
-        case Parameters::DBTYPE_MSA_DB:
-            f = {DBFIELD_KEY, DBFIELD_MSA};
-            break;
-        case Parameters::DBTYPE_GENERIC_DB:
-            f = {DBFIELD_KEY, DBFIELD_DATA};
             break;
         default:
-            // OMIT_FILE, OFFSETDB, DIRECTORY, FLATFILE, SEQTAXDB, STDIN, URI have no record layout
-            Debug(Debug::ERROR) << "Database type " << type << " has no parquet layout\n";
+            Debug(Debug::ERROR) << "Database type " << Parameters::getDbTypeName(dbtype) << " has no parquet layout\n";
             EXIT(EXIT_FAILURE);
     }
-    return f;
+    if (optional & OPT_TAX_RANKS) {
+        c.push_back(ColumnSpec{"ranks", COL_STRING});
+    }
+    if (optional & OPT_TAX_LINEAGE) {
+        c.push_back(ColumnSpec{"lineage", COL_STRING});
+    }
+    for (size_t i = 0; i < layout.extraColumns; i++) {
+        c.push_back(ColumnSpec{"col_" + SSTR(c.size()), COL_STRING});
+    }
+    return c;
 }
 
 void ParquetDBWriter::addColumn(const char* name, carquet_physical_type type, const carquet_logical_type_t* logical){
     status = carquet_schema_add_column(schema, name, type, logical, CARQUET_REPETITION_REQUIRED, 0, 0);
     record_batch.push_back(Column(type));
-}
-
-ParquetDBWriter::ColumnSpec ParquetDBWriter::fieldSpec(const int field){
-    if (field >= DBFIELD_PROFILE_AA && field < DBFIELD_PROFILE_AA + 20){
-        static const char* aaNames[20] = {"A","C","D","E","F","G","H","I","K","L",
-                                          "M","N","P","Q","R","S","T","V","W","Y"};
-        return ColumnSpec{aaNames[field - DBFIELD_PROFILE_AA], COL_INT8};
-    }
-    switch (field) {
-        // keys are always INT64 so uint32 keys > INT32_MAX stay positive and the schema is build independent
-        case DBFIELD_KEY:               return ColumnSpec{"key",               COL_INT64};
-        case DBFIELD_QUERY:             return ColumnSpec{"query",             COL_INT64};
-        case DBFIELD_TARGET:            return ColumnSpec{"target",            COL_INT64};
-        case DBFIELD_REPRESENTATIVE:    return ColumnSpec{"representative",    COL_INT64};
-        case DBFIELD_MEMBER:            return ColumnSpec{"member",            COL_INT64};
-
-        case DBFIELD_SEQUENCE:          return ColumnSpec{"sequence",          COL_STRING};
-        case DBFIELD_BACKTRACE:         return ColumnSpec{"backtrace",         COL_STRING};
-        case DBFIELD_RANK:              return ColumnSpec{"rank",              COL_STRING};
-        case DBFIELD_NAME:              return ColumnSpec{"name",              COL_STRING};
-        case DBFIELD_RANKS:             return ColumnSpec{"ranks",             COL_STRING};
-        case DBFIELD_LINEAGE:           return ColumnSpec{"lineage",           COL_STRING};
-        case DBFIELD_MSA:               return ColumnSpec{"msa",               COL_STRING};
-        case DBFIELD_DATA:              return ColumnSpec{"data",              COL_STRING};
-        case DBFIELD_ACCESSION:         return ColumnSpec{"accession",         COL_STRING};
-        case DBFIELD_BLOB:              return ColumnSpec{"blob",              COL_BINARY};
-
-        case DBFIELD_POSITION:          return ColumnSpec{"position",          COL_INT32};
-        case DBFIELD_QUERY_RESIDUE:     return ColumnSpec{"query_residue",     COL_UINT8};
-        case DBFIELD_CONSENSUS_RESIDUE: return ColumnSpec{"consensus_residue", COL_UINT8};
-        case DBFIELD_NEFF:              return ColumnSpec{"neff",              COL_UINT8};
-        case DBFIELD_GAP_DEL:           return ColumnSpec{"gap_del",           COL_UINT8};
-        case DBFIELD_GAP_INS:           return ColumnSpec{"gap_ins",           COL_UINT8};
-
-        case DBFIELD_SCORE:             return ColumnSpec{"score",             COL_INT32};
-        case DBFIELD_SEQID:             return ColumnSpec{"seqId",             COL_FLOAT};
-        case DBFIELD_EVALUE:            return ColumnSpec{"evalue",            COL_DOUBLE};
-        case DBFIELD_QSTART:            return ColumnSpec{"qStart",            COL_INT32};
-        case DBFIELD_QEND:              return ColumnSpec{"qEnd",              COL_INT32};
-        case DBFIELD_QLEN:              return ColumnSpec{"qLen",              COL_INT32};
-        case DBFIELD_TSTART:            return ColumnSpec{"tStart",            COL_INT32};
-        case DBFIELD_TEND:              return ColumnSpec{"tEnd",              COL_INT32};
-        case DBFIELD_TLEN:              return ColumnSpec{"tLen",              COL_INT32};
-        case DBFIELD_QORFSTART:         return ColumnSpec{"qOrfStart",         COL_INT32};
-        case DBFIELD_QORFEND:           return ColumnSpec{"qOrfEnd",           COL_INT32};
-        case DBFIELD_TORFSTART:         return ColumnSpec{"tOrfStart",         COL_INT32};
-        case DBFIELD_TORFEND:           return ColumnSpec{"tOrfEnd",           COL_INT32};
-        case DBFIELD_PREFSCORE:         return ColumnSpec{"prefScore",         COL_INT32};
-        case DBFIELD_DIAGONAL:          return ColumnSpec{"diagonal",          COL_INT16};
-        case DBFIELD_TAXID:             return ColumnSpec{"taxid",             COL_INT32};
-        case DBFIELD_TAX_NUM_SEQS:      return ColumnSpec{"num_seqs",          COL_INT32};
-        case DBFIELD_TAX_ASSIGNED_SEQS: return ColumnSpec{"assigned_seqs",     COL_INT32};
-        case DBFIELD_TAX_AGREE_SEQS:    return ColumnSpec{"agree_seqs",        COL_INT32};
-        case DBFIELD_TAX_SUPPORT:       return ColumnSpec{"support",           COL_FLOAT};
-        case DBFIELD_FILE_NUMBER:       return ColumnSpec{"file_number",       COL_INT64};
-        default:
-            Debug(Debug::ERROR) << "Tried to create schema for unkown database field, field number:" << field << "\n";
-            EXIT(EXIT_FAILURE);
-    }
 }
 
 void ParquetDBWriter::addSpecColumn(const ColumnSpec& spec){
@@ -334,7 +215,6 @@ void ParquetDBWriter::addSpecColumn(const ColumnSpec& spec){
         case COL_FLOAT:  addColumn(spec.name.c_str(), CARQUET_PHYSICAL_FLOAT, NULL); break;
         case COL_DOUBLE: addColumn(spec.name.c_str(), CARQUET_PHYSICAL_DOUBLE, NULL); break;
         case COL_STRING: addColumn(spec.name.c_str(), CARQUET_PHYSICAL_BYTE_ARRAY, &string_type); break;
-        case COL_BINARY: addColumn(spec.name.c_str(), CARQUET_PHYSICAL_BYTE_ARRAY, NULL); break; // binary, not UTF-8
     }
     columnNames.push_back(spec.name);
     columnTypes.push_back(spec.type);
@@ -349,7 +229,7 @@ ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
         case Parameters::OUTFMT_FIDENT:    return ColumnSpec{"fident",    COL_FLOAT};
         case Parameters::OUTFMT_PIDENT:    return ColumnSpec{"pident",    COL_FLOAT};
         case Parameters::OUTFMT_NIDENT:    return ColumnSpec{"nident",    COL_INT32};
-        case Parameters::OUTFMT_QSTART:    return ColumnSpec{"Qstart",    COL_INT32};
+        case Parameters::OUTFMT_QSTART:    return ColumnSpec{"qstart",    COL_INT32};
         case Parameters::OUTFMT_QEND:      return ColumnSpec{"qend",      COL_INT32};
         case Parameters::OUTFMT_QLEN:      return ColumnSpec{"qlen",      COL_INT32};
         case Parameters::OUTFMT_TSTART:    return ColumnSpec{"tstart",    COL_INT32};
@@ -357,7 +237,7 @@ ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
         case Parameters::OUTFMT_TLEN:      return ColumnSpec{"tlen",      COL_INT32};
         case Parameters::OUTFMT_ALNLEN:    return ColumnSpec{"alnlen",    COL_INT32};
         case Parameters::OUTFMT_RAW:       return ColumnSpec{"raw",       COL_INT32};
-        case Parameters::OUTFMT_BITS:      return ColumnSpec{"score",     COL_INT32};
+        case Parameters::OUTFMT_BITS:      return ColumnSpec{"bits",      COL_INT32};
         case Parameters::OUTFMT_CIGAR:     return ColumnSpec{"cigar",     COL_STRING};
         case Parameters::OUTFMT_QSEQ:      return ColumnSpec{"qseq",      COL_STRING};
         case Parameters::OUTFMT_TSEQ:      return ColumnSpec{"tseq",      COL_STRING};
@@ -525,10 +405,6 @@ void ParquetDBWriter::close(){
     checkStatus("Closing parquet writer failed");
 }
 
-// ---------------------------------------------------------------------------------------------
-// DB -> parquet conversion (convert2parquet)
-// ---------------------------------------------------------------------------------------------
-
 ParquetDBWriter::WriterOptions ParquetDBWriter::writerOptionsFromParameters(const Parameters& par){
     // 5 (brotli) is only offered when carquet is built with -DCARQUET_ENABLE_BROTLI=ON
     static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY,
@@ -545,27 +421,38 @@ void ParquetDBWriter::setWriterOptions(const WriterOptions& options){
     flush_bytes = std::min<size_t>(DEFAULT_FLUSH_BYTES, options.rowGroupSize);
 }
 
-bool ParquetDBWriter::isSupportedDbType(const int dbtype){
-    switch (dbtype & Parameters::DBTYPE_MASK) {
-        case Parameters::DBTYPE_AMINO_ACIDS:
-        case Parameters::DBTYPE_NUCLEOTIDES:
-        case Parameters::DBTYPE_HMM_PROFILE:
-        case Parameters::DBTYPE_ALIGNMENT_RES:
-        case Parameters::DBTYPE_CLUSTER_RES:
-        case Parameters::DBTYPE_PREFILTER_RES:
-        case Parameters::DBTYPE_PREFILTER_REV_RES:
-        case Parameters::DBTYPE_TAXONOMICAL_RESULT:
-        case Parameters::DBTYPE_MSA_DB:
-        case Parameters::DBTYPE_GENERIC_DB:
-            return true;
-        default:
-            // CA3M (binary msa column), INDEX_DB (binary k-mer tables), OMIT_FILE, OFFSETDB and the validation-only types
-            return false;
+static std::vector<std::pair<const char*, const char*>> firstLineFields(const char* entry){
+    std::vector<std::pair<const char*, const char*>> c;
+    const char* start = entry;
+    for (const char* p = entry; ; p++) {
+        if (*p == '\t' || *p == '\n' || *p == '\0') {
+            c.emplace_back(start, p);
+            if (*p != '\t') break;
+            start = p + 1;
+        }
     }
+    return c;
+}
+
+static bool isIntegerField(const std::pair<const char*, const char*>& f){
+    const char* p = f.first;
+    p += (p < f.second && *p == '-');
+    if (p == f.second) return false;
+    for (; p < f.second; p++) if (*p < '0' || *p > '9') return false;
+    return true;
+}
+
+static bool isBacktraceField(const std::pair<const char*, const char*>& f){
+    bool letter = false;
+    for (const char* p = f.first; p < f.second; p++) {
+        const bool op = (*p == 'M' || *p == 'I' || *p == 'D');
+        if (op == false && (*p < '0' || *p > '9')) return false;
+        letter |= op;
+    }
+    return letter;
 }
 
 static bool isLineageField(const char* s, const char* end){
-    // lineage is ';' separated and either all taxids (--tax-lineage 2) or all "<rank char>_<name>" (--tax-lineage 1)
     if (s == end) {
         return false;
     }
@@ -587,35 +474,86 @@ static bool isLineageField(const char* s, const char* end){
     return allNumeric || allRankPrefixed;
 }
 
-// taxonomy layout of one entry: taxid rank name [num_seqs assigned agree support] [ranks] [lineage]
-unsigned int ParquetDBWriter::detectTaxonomyColumns(const char* entry){
-    std::vector<std::pair<const char*, const char*>> c;
-    const char* start = entry;
-    for (const char* p = entry; ; p++) {
-        if (*p == '\t' || *p == '\n' || *p == '\0') {
-            c.emplace_back(start, p);
-            if (*p != '\t') break;
-            start = p + 1;
-        }
+static unsigned int taxonomyTail(const std::vector<std::pair<const char*, const char*>>& c, const size_t base,
+                                 size_t& extraColumns){
+    const size_t extra = c.size() > base ? c.size() - base : 0;
+    extraColumns = 0;
+    if (extra == 2) {
+        return ParquetDBWriter::OPT_TAX_RANKS | ParquetDBWriter::OPT_TAX_LINEAGE;
+    } else if (extra == 1) {
+        return isLineageField(c[base].first, c[base].second) ? ParquetDBWriter::OPT_TAX_LINEAGE : ParquetDBWriter::OPT_TAX_RANKS;
     }
-    auto isInteger = [](const std::pair<const char*, const char*>& f) {
-        if (f.first == f.second) return false;
-        for (const char* p = f.first; p < f.second; p++) if (*p < '0' || *p > '9') return false;
-        return true;
-    };
-    unsigned int optional = DBOPT_NONE;
+    extraColumns = extra;
+    return ParquetDBWriter::OPT_NONE;
+}
+
+unsigned int ParquetDBWriter::detectTaxonomyColumns(const char* entry, size_t& extraColumns){
+    const std::vector<std::pair<const char*, const char*>> c = firstLineFields(entry);
+    unsigned int optional = OPT_NONE;
     size_t base = 3;
-    if (c.size() >= 7 && isInteger(c[3]) && isInteger(c[4]) && isInteger(c[5])) {
-        optional |= DBOPT_TAX_AGGREGATE;
+    if (c.size() >= 7 && isIntegerField(c[3]) && isIntegerField(c[4]) && isIntegerField(c[5])) {
+        optional |= OPT_TAX_AGGREGATE;
         base = 7;
     }
-    const size_t extra = c.size() > base ? c.size() - base : 0;
-    if (extra >= 2) {
-        optional |= DBOPT_TAX_RANKS | DBOPT_TAX_LINEAGE;
-    } else if (extra == 1) {
-        optional |= isLineageField(c[base].first, c[base].second) ? DBOPT_TAX_LINEAGE : DBOPT_TAX_RANKS;
+    return optional | taxonomyTail(c, base, extraColumns);
+}
+
+ParquetDBWriter::LineLayout ParquetDBWriter::detectLineLayout(DBReader<DBKeyType>& reader, const int thread_idx){
+    LineLayout layout;
+    if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_TAXONOMICAL_RESULT)) {
+        bool found = false;
+        for (size_t id = 0; id < reader.getSize(); id++) {
+            const char* data = reader.getData(id, thread_idx);
+            if (data == NULL || *data == '\0') {
+                continue;
+            }
+            if (found == false) {
+                layout.optional = detectTaxonomyColumns(data, layout.extraColumns);
+                found = true;
+            }
+            if (Util::fast_atoi<int>(data) != 0) {
+                layout.optional = detectTaxonomyColumns(data, layout.extraColumns);
+                break;
+            }
+        }
+        return layout;
     }
-    return optional;
+    if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_ALIGNMENT_RES) == false) {
+        return layout;
+    }
+    for (size_t id = 0; id < reader.getSize(); id++) {
+        const char* data = reader.getData(id, thread_idx);
+        if (data == NULL || *data == '\0') {
+            continue;
+        }
+        const std::vector<std::pair<const char*, const char*>> c = firstLineFields(data);
+        size_t pos = Matcher::ALN_RES_WITHOUT_BT_COL_CNT;
+        if (c.size() < pos) {
+            Debug(Debug::ERROR) << "Unexpected number of alignment columns: " << c.size() << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        if (c.size() >= pos + 4 && isIntegerField(c[pos]) && isIntegerField(c[pos + 1])
+            && isIntegerField(c[pos + 2]) && isIntegerField(c[pos + 3])) {
+            layout.optional |= OPT_ORF;
+            pos += 4;
+        }
+        if (c.size() > pos && isBacktraceField(c[pos])) {
+            layout.optional |= OPT_BACKTRACE;
+            pos++;
+        }
+        if (c.size() >= pos + 3 && isIntegerField(c[pos])) {
+            layout.optional |= OPT_TAX;
+            pos += 3;
+            layout.optional |= taxonomyTail(c, pos, layout.extraColumns);
+        } else {
+            layout.extraColumns = c.size() - pos;
+        }
+        if (layout.extraColumns > 0) {
+            Debug(Debug::WARNING) << layout.extraColumns << " alignment columns of unknown meaning, written as string columns\n";
+        }
+        return layout;
+    }
+    return layout;
 }
 
 // strict integer parse: optional '-', 1-19 digits, within [lo, hi]
@@ -630,7 +568,7 @@ static bool parseInteger(const char* s, size_t n, const int64_t lo, const int64_
     bool bad = false;
     for (size_t i = 0; i < n; i++) {
         const unsigned int d = static_cast<unsigned char>(s[i]) - '0';
-        bad |= (d > 9);       
+        bad |= (d > 9);
         v = v * 10 + d;
     }
     if (bad || v > static_cast<uint64_t>(INT64_MAX) + negative) {
@@ -659,7 +597,6 @@ void ParquetDBWriter::writeField(const int column, const char* s, const size_t n
         case COL_FLOAT:  { float v = 0;  ok = parseFloating(s, n, v); if (ok) writeCell(v, column); break; }
         case COL_DOUBLE: { double v = 0; ok = parseFloating(s, n, v); if (ok) writeCell(v, column); break; }
         case COL_STRING:
-        case COL_BINARY:
             writeCell(s, n, column);
             break;
     }
@@ -670,27 +607,48 @@ void ParquetDBWriter::writeField(const int column, const char* s, const size_t n
     }
 }
 
-void ParquetDBWriter::writeEntry(const DBKeyType key, const char* data, const size_t len){
-    const int64_t k = static_cast<int64_t>(key);
+void ParquetDBWriter::writeFields(const char* start, const char* end, const int firstColumn, const DBKeyType key){
     currentKey = key;
-    const int type = parseLines ? -1 : (dbtype & Parameters::DBTYPE_MASK);
-    switch (type) {
+    const int columns = static_cast<int>(columnTypes.size());
+    int col = firstColumn;
+    if (start < end) {
+        const char* field = start;
+        for (const char* p = start; ; p++) {
+            if (p == end || *p == '\t') {
+                if (col < columns) {
+                    writeField(col, field, p - field);
+                }
+                col++;
+                if (p == end) {
+                    break;
+                }
+                field = p + 1;
+            }
+        }
+    }
+    if (col != columns) {
+        Debug(Debug::ERROR) << "Entry " << key << " has a line with " << (col - firstColumn) << " columns, expected "
+                            << (columns - firstColumn) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void ParquetDBWriter::writeEntry(const std::string& entryName, const char* data, const size_t len){
+    switch (dbtype & Parameters::DBTYPE_MASK) {
         case Parameters::DBTYPE_AMINO_ACIDS:
         case Parameters::DBTYPE_NUCLEOTIDES: {
             size_t l = len;
             while (l > 0 && data[l - 1] == '\n') {
                 l--;
             }
-            put(0, k);
-            put(1, data, l);
+            writeCell(entryName, 0);
+            writeCell(data, l, 1);
             endRow();
             break;
         }
-        case Parameters::DBTYPE_GENERIC_DB:
         case Parameters::DBTYPE_MSA_DB:
-        case Parameters::DBTYPE_INDEX_DB:
-            put(0, k);
-            put(1, data, len);
+            writeCell(entryName, 0);
+            writeCell(data, len, 1);
             endRow();
             break;
         case Parameters::DBTYPE_HMM_PROFILE: {
@@ -699,61 +657,21 @@ void ParquetDBWriter::writeEntry(const DBKeyType key, const char* data, const si
             for (size_t pos = 0; pos < positions; pos++) {
                 const char* p = data + pos * Sequence::PROFILE_READIN_SIZE;
                 int col = 0;
-                put(col++, k);
-                put(col++, static_cast<int>(pos));
+                writeCell(entryName, col++);
+                writeCell(static_cast<int>(pos), col++);
                 for (size_t aa = 0; aa < Sequence::PROFILE_AA_SIZE; aa++) {
-                    put(col++, static_cast<int>(static_cast<signed char>(p[aa])));
+                    writeCell(static_cast<int>(static_cast<signed char>(p[aa])), col++);
                 }
                 for (size_t b = Sequence::PROFILE_AA_SIZE; b < Sequence::PROFILE_READIN_SIZE; b++) {
-                    put(col++, static_cast<int>(static_cast<unsigned char>(p[b])));
+                    writeCell(static_cast<int>(static_cast<unsigned char>(p[b])), col++);
                 }
                 endRow();
             }
             break;
         }
-        default: {
-            // tab separated lines: alignment, prefilter, cluster, taxonomy, and generic DBs with a schema;
-            // native column 0 is the entry key, column c the (c-1)-th field of the line
-            // fields are split byte by byte
-            const char* p = data;
-            const char* end = data + len;
-            while (p < end && *p != '\0') {
-                if (*p == '\n') {
-                    p++;    // empty line
-                    continue;
-                }
-                put(0, k);
-                int col = 1;
-                const char* start = p;
-                while (true) {
-                    const unsigned char c = static_cast<unsigned char>(*p);
-                    if (c <= '\n' && (c == '\t' || c == '\n' || c == '\0')) {
-                        if (col < nativeColumns) {
-                            const int out = projection[col];
-                            if (out >= 0) {
-                                writeField(out, start, p - start);
-                            }
-                        }
-                        col++;
-                        if (c != '\t') {
-                            break;
-                        }
-                        start = p + 1;
-                    }
-                    p++;
-                }
-                if (col != nativeColumns) {
-                    Debug(Debug::ERROR) << "Entry " << key << " has a line with " << (col - 1) << " columns, expected "
-                                        << (nativeColumns - 1) << "\n";
-                    EXIT(EXIT_FAILURE);
-                }
-                endRow();
-                if (p < end && *p == '\n') {
-                    p++;
-                }
-            }
-            break;
-        }
+        default:
+            Debug(Debug::ERROR) << "writeEntry does not support " << Parameters::getDbTypeName(dbtype) << "\n";
+            EXIT(EXIT_FAILURE);
     }
 }
 
@@ -767,132 +685,8 @@ const char* ParquetDBWriter::columnTypeName(const ColumnType type){
         case COL_FLOAT:  return "float";
         case COL_DOUBLE: return "double";
         case COL_STRING: return "string";
-        case COL_BINARY: return "binary";
     }
     return "unknown";
-}
-
-bool ParquetDBWriter::parseSchema(const std::string& text, std::vector<ColumnSpec>& columns, std::string& error){
-    struct TypeName { const char* name; ColumnType type; };
-    static const TypeName typeNames[] = {
-        {"int8", COL_INT8}, {"tinyint", COL_INT8}, {"uint8", COL_UINT8}, {"utinyint", COL_UINT8},
-        {"int16", COL_INT16}, {"smallint", COL_INT16}, {"int32", COL_INT32}, {"int", COL_INT32},
-        {"integer", COL_INT32}, {"int64", COL_INT64}, {"bigint", COL_INT64}, {"float", COL_FLOAT},
-        {"real", COL_FLOAT}, {"double", COL_DOUBLE}, {"string", COL_STRING}, {"varchar", COL_STRING},
-        {"text", COL_STRING}
-    };
-    columns.clear();
-    std::string t = text;
-    // trim whitespace and the surrounding braces
-    t.erase(0, t.find_first_not_of(" \t\n"));
-    t.erase(t.find_last_not_of(" \t\n") + 1);
-    if (t.size() < 2 || t.front() != '{' || t.back() != '}') {
-        error = "schema must look like '{name:type, name:type, ...}'";
-        return false;
-    }
-    t = t.substr(1, t.size() - 2);
-    std::vector<std::string> entries = Util::split(t, ",");
-    for (size_t i = 0; i < entries.size(); i++) {
-        std::string e = entries[i];
-        e.erase(0, e.find_first_not_of(" \t\n"));
-        e.erase(e.find_last_not_of(" \t\n") + 1);
-        const size_t colon = e.find(':');
-        if (colon == std::string::npos) {
-            error = "column '" + e + "' has no ':type'";
-            return false;
-        }
-        std::string name = e.substr(0, colon);
-        std::string type = e.substr(colon + 1);
-        name.erase(name.find_last_not_of(" \t") + 1);
-        type.erase(0, type.find_first_not_of(" \t"));
-        if (name.empty() || (isalpha(name[0]) == 0 && name[0] != '_')) {
-            error = "invalid column name '" + name + "'";
-            return false;
-        }
-        for (size_t c = 0; c < name.size(); c++) {
-            if (isalnum(name[c]) == 0 && name[c] != '_') {
-                error = "invalid column name '" + name + "'";
-                return false;
-            }
-        }
-        std::transform(type.begin(), type.end(), type.begin(), ::tolower);
-        bool found = false;
-        for (size_t n = 0; n < sizeof(typeNames) / sizeof(typeNames[0]); n++) {
-            if (type == typeNames[n].name) {
-                columns.push_back(ColumnSpec{name, typeNames[n].type});
-                found = true;
-                break;
-            }
-        }
-        if (found == false) {
-            error = "unknown type '" + type + "' of column '" + name + "' (int8, uint8, int16, int32, int64, float, double, string)";
-            return false;
-        }
-        for (size_t c = 0; c + 1 < columns.size(); c++) {
-            if (columns[c].name == name) {
-                error = "column '" + name + "' is given twice";
-                return false;
-            }
-        }
-    }
-    if (columns.empty()) {
-        error = "schema has no columns";
-        return false;
-    }
-    return true;
-}
-
-void ParquetDBWriter::initFromSchema(const char* resultFile, const int dbtype, const unsigned int optional,
-                                     const std::vector<ColumnSpec>& schemaColumns){
-    this->dbtype = dbtype;
-    std::vector<ColumnSpec> out;
-    if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_GENERIC_DB)) {
-        // the entry key is always the first column, the schema describes the fields of each line
-        for (size_t i = 0; i < schemaColumns.size(); i++) {
-            if (schemaColumns[i].name == "key") {
-                Debug(Debug::ERROR) << "Column name 'key' is reserved for the entry key of generic DBs\n";
-                EXIT(EXIT_FAILURE);
-            }
-        }
-        out.push_back(ColumnSpec{"key", COL_INT64});
-        out.insert(out.end(), schemaColumns.begin(), schemaColumns.end());
-        setIdentityProjection(out.size());
-        parseLines = true;
-    } else {
-        // select columns of the layout by name; the output keeps the schema order
-        const std::vector<int> layout = dbTypeToFields(dbtype, optional);
-        nativeColumns = static_cast<int>(layout.size());
-        projection.assign(layout.size(), -1);
-        for (size_t i = 0; i < schemaColumns.size(); i++) {
-            int native = -1;
-            for (size_t j = 0; j < layout.size(); j++) {
-                if (fieldSpec(layout[j]).name == schemaColumns[i].name) {
-                    native = static_cast<int>(j);
-                    break;
-                }
-            }
-            if (native < 0) {
-                std::string names;
-                for (size_t j = 0; j < layout.size(); j++) {
-                    names += (j > 0 ? ", " : "") + fieldSpec(layout[j]).name;
-                }
-                Debug(Debug::ERROR) << "Column '" << schemaColumns[i].name << "' is not part of the "
-                                    << Parameters::getDbTypeName(dbtype) << " layout: " << names << "\n";
-                EXIT(EXIT_FAILURE);
-            }
-            const ColumnSpec spec = fieldSpec(layout[native]);
-            if (spec.type != schemaColumns[i].type) {
-                Debug(Debug::ERROR) << "Column '" << spec.name << "' is " << columnTypeName(spec.type)
-                                    << ", conversion to " << columnTypeName(schemaColumns[i].type)
-                                    << " is not supported for non-generic DBs\n";
-                EXIT(EXIT_FAILURE);
-            }
-            projection[native] = static_cast<int>(i);
-            out.push_back(spec);
-        }
-        parseLines = false;
-    }
-    initFromSpecs(resultFile, out);
 }
 
 static size_t availableMemory(){
@@ -934,46 +728,32 @@ static std::vector<size_t> splitByBytes(DBReader<DBKeyType>& reader, const std::
     return bounds;
 }
 
-static std::string sidecarName(const std::string& output, const bool multiFile, const std::string& kind){
-    if (multiFile) {
-        return output + "/_" + kind + ".pq";
-    }
-    const size_t base = output.find_last_of('/') + 1;   // 0 without a directory (npos + 1)
-    return output.substr(0, base) + "_" + output.substr(base) + "." + kind + ".pq";
-}
-
-std::string ParquetDBWriter::lookupParquetName(const std::string& output, const bool multiFile){
-    return sidecarName(output, multiFile, "lookup");
-}
-
-std::string ParquetDBWriter::emptyParquetName(const std::string& output, const bool multiFile){
-    return sidecarName(output, multiFile, "empty");
-}
-
-static void removeStaleParquet(const std::string& output){
-    const std::string singles[] = {ParquetDBWriter::lookupParquetName(output, false), ParquetDBWriter::emptyParquetName(output, false)};
-    for (const std::string& single : singles) {
-        if (FileUtil::fileExists(single.c_str())) {
-            FileUtil::remove(single.c_str());
-        }
-    }
-    if (FileUtil::directoryExists(output.c_str())) {
-        DIR* dir = opendir(output.c_str());
-        if (dir != NULL) {
+std::vector<std::string> ParquetDBWriter::directoryPartNames(const std::string& dir, const size_t files){
+    if (FileUtil::directoryExists(dir.c_str())) {
+        DIR* d = opendir(dir.c_str());
+        if (d != NULL) {
             struct dirent* ent;
-            while ((ent = readdir(dir)) != NULL) {
+            while ((ent = readdir(d)) != NULL) {
                 const std::string name = ent->d_name;
-                if ((name.compare(0, 5, "part-") == 0 && name.find(".parquet") != std::string::npos)
-                    || name.compare(0, 10, "_lookup.pq") == 0 || name.compare(0, 9, "_empty.pq") == 0) {
-                    FileUtil::remove((output + "/" + name).c_str());
+                if (name.compare(0, 5, "part-") == 0 && name.find(".parquet") != std::string::npos) {
+                    FileUtil::remove((dir + "/" + name).c_str());
                 }
             }
-            closedir(dir);
+            closedir(d);
         }
-        rmdir(output.c_str());
-    } else if (FileUtil::fileExists(output.c_str())) {
-        FileUtil::remove(output.c_str());
+    } else {
+        if (FileUtil::fileExists(dir.c_str())) {
+            FileUtil::remove(dir.c_str());
+        }
+        FileUtil::makeDir(dir.c_str());
     }
+    std::vector<std::string> names;
+    for (size_t f = 0; f < files; f++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "/part-%05zu.parquet", f);
+        names.push_back(dir + buf);
+    }
+    return names;
 }
 
 void ParquetDBWriter::removeNumberedParquet(const std::string& dir, const std::string& prefix){
@@ -1000,42 +780,8 @@ void ParquetDBWriter::removeNumberedParquet(const std::string& dir, const std::s
     closedir(d);
 }
 
-static void writeLookupParquet(DBReader<DBKeyType>& reader, const std::string& name,
-                               const ParquetDBWriter::WriterOptions& options){
-    const std::string tmp = name + ".tmp";
-    ParquetDBWriter w;
-    w.setWriterOptions(options);
-    w.initFromFields(tmp.c_str(), {ParquetDBWriter::DBFIELD_KEY, ParquetDBWriter::DBFIELD_ACCESSION,
-                                   ParquetDBWriter::DBFIELD_FILE_NUMBER});
-    DBReader<DBKeyType>::LookupEntry* lookup = reader.getLookup();
-    for (size_t i = 0; i < reader.getLookupSize(); i++) {
-        w.writeCell(static_cast<int64_t>(lookup[i].id), 0);
-        w.writeCell(lookup[i].entryName, 1);
-        w.writeCell(static_cast<int64_t>(lookup[i].fileNumber), 2);
-        w.endRow();
-    }
-    w.close();
-    FileUtil::move(tmp.c_str(), name.c_str());
-}
-
-static void writeEmptyKeysParquet(std::vector<DBKeyType>& keys, const std::string& name,
-                                  const ParquetDBWriter::WriterOptions& options){
-    std::sort(keys.begin(), keys.end());
-    const std::string tmp = name + ".tmp";
-    ParquetDBWriter w;
-    w.setWriterOptions(options);
-    w.initFromFields(tmp.c_str(), {ParquetDBWriter::DBFIELD_KEY});
-    for (size_t i = 0; i < keys.size(); i++) {
-        w.writeCell(static_cast<int64_t>(keys[i]), 0);
-        w.endRow();
-    }
-    w.close();
-    FileUtil::move(tmp.c_str(), name.c_str());
-}
-
-void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::string& output, const int sortMode,
-                                       const int threads, const WriterOptions& options, DBReader<DBKeyType>* lookupReader,
-                                       const std::vector<ColumnSpec>& schemaColumns, const ConvertHooks& hooks){
+void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const int sortMode, const int threads,
+                                       const WriterOptions& options, const ConvertHooks& hooks){
     const size_t TARGET_FILE_BYTES = 2ULL * 1024 * 1024 * 1024;   // raw DB bytes per output file
     const size_t MIN_FILE_BYTES = 256ULL * 1024 * 1024;           // smallest file worth a separate worker
     const size_t SUB_BYTES = 256ULL * 1024 * 1024;                // spillsort key sub-range
@@ -1043,11 +789,13 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::s
 
     const size_t rawBytes = reader.getTotalDataSize();
     const size_t entries = reader.getSize();
-    const unsigned int optional = detectOptionalColumns(reader, 0);
 
     int mode = sortMode;
     if (mode == SORT_MODE_AUTO) {
         mode = (rawBytes < availableMemory() / 2) ? SORT_MODE_KEYORDER : SORT_MODE_SPILLSORT;
+    }
+    if (entries == 0) {
+        mode = SORT_MODE_KEYORDER;
     }
     size_t files = std::max((rawBytes + TARGET_FILE_BYTES - 1) / TARGET_FILE_BYTES,
                             std::min<size_t>(threads, (rawBytes + MIN_FILE_BYTES - 1) / MIN_FILE_BYTES));
@@ -1056,60 +804,15 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::s
     const size_t perWorker = (mode == SORT_MODE_SPILLSORT) ? 3 * SUB_BYTES : WORKER_BYTES;
     const int workers = static_cast<int>(std::max<size_t>(1, std::min<size_t>(std::min<size_t>(threads, files), availableMemory() / perWorker)));
 
-    std::vector<std::string> names;
-    if (hooks.partNames) {
-        names = hooks.partNames(files);
-    } else if (files == 1) {
-        removeStaleParquet(output);
-        names.push_back(output);
-    } else {
-        removeStaleParquet(output);
-        FileUtil::makeDir(output.c_str());
-        for (size_t f = 0; f < files; f++) {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "/part-%05zu.parquet", f);
-            names.push_back(output + buf);
-        }
-    }
+    const std::vector<std::string> names = hooks.partNames(files);
     const char* modeName[] = {"auto", "linear", "keyorder", "spillsort"};
     Debug(Debug::INFO) << "Writing " << files << " parquet file(s) with " << workers << " worker(s), sort mode "
                        << modeName[mode] << "\n";
-    if (lookupReader != NULL) {
-        const std::string lookupName = lookupParquetName(output, files > 1);
-        Debug(Debug::INFO) << "Writing lookup to " << lookupName << "\n";
-        writeLookupParquet(*lookupReader, lookupName, options);
-    }
 
-    // each output file is written by one worker;
+    // each output file is written by one worker into <name>.tmp, renamed when complete
     auto openPart = [&](ParquetDBWriter& w, size_t f) {
         w.setWriterOptions(options);
-        if (hooks.openPart) {
-            hooks.openPart(w, names[f] + ".tmp");
-        } else if (schemaColumns.empty()) {
-            w.initFromDbType((names[f] + ".tmp").c_str(), reader.getDbtype(), optional);
-        } else {
-            w.initFromSchema((names[f] + ".tmp").c_str(), reader.getDbtype(), optional, schemaColumns);
-        }
-    };
-
-    std::vector<DBKeyType> emptyKeys;
-    std::mutex emptyLock;
-    auto writeEntryRows = [&](ParquetDBWriter& w, DBKeyType key, char* data, size_t len, unsigned int thread_idx) {
-        if (hooks.writeEntry) {
-            hooks.writeEntry(w, key, data, len, thread_idx);
-        } else {
-            const size_t rowsBefore = w.getRowsWritten();
-            w.writeEntry(key, data, len);
-            if (w.getRowsWritten() == rowsBefore) {
-                std::lock_guard<std::mutex> guard(emptyLock);
-                emptyKeys.push_back(key);
-            }
-        }
-    };
-    auto writeEmptyKeys = [&]() {
-        if (!hooks.writeEntry) {
-            writeEmptyKeysParquet(emptyKeys, emptyParquetName(output, files > 1), options);
-        }
+        hooks.openPart(w, names[f] + ".tmp");
     };
     auto closePart = [&](ParquetDBWriter& w, size_t f) {
         w.close();
@@ -1144,22 +847,21 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::s
                 progress.updateProgress();
                 const size_t id = (order != NULL) ? (*order)[i] : i;
                 char* data = reader.getData(id, thread_idx);
-                writeEntryRows(w, reader.getDbKey(id), data, entryLength(reader, id, data), thread_idx);
+                hooks.writeEntry(w, reader.getDbKey(id), data, entryLength(reader, id, data), thread_idx);
             }
             closePart(w, f);
         }
-        writeEmptyKeys();
         return;
     }
 
-    // spillsort scatter entries in file order into one temporary file per key sub-range
+    // spillsort phase 1: scatter entries in file order into one temporary file per key sub-range
     const size_t subs = std::max(files, (rawBytes + SUB_BYTES - 1) / SUB_BYTES);
     const std::vector<size_t> subBounds = splitByBytes(reader, NULL, subs);
     std::vector<DBKeyType> subFirstKey(subs);
     for (size_t s = 0; s < subs; s++) {
         subFirstKey[s] = reader.getDbKey(std::min(subBounds[s], entries - 1));
     }
-    const std::string spillDir = output + ".spill";
+    const std::string spillDir = names[0] + ".spill";
     FileUtil::makeDir(spillDir.c_str());
     struct Spill {
         std::mutex lock;
@@ -1246,7 +948,7 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::s
             }
             std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) { return a.key < b.key; });
             for (size_t i = 0; i < ents.size(); i++) {
-                writeEntryRows(w, static_cast<DBKeyType>(ents[i].key), current.data() + ents[i].off, ents[i].len, thread_idx);
+                hooks.writeEntry(w, static_cast<DBKeyType>(ents[i].key), current.data() + ents[i].off, ents[i].len, thread_idx);
             }
             if (prefetch.joinable()) {
                 prefetch.join();
@@ -1257,5 +959,4 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const std::s
         closePart(w, f);
     }
     rmdir(spillDir.c_str());
-    writeEmptyKeys();
 }
