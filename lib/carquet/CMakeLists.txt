@@ -68,6 +68,9 @@ option(CARQUET_BUNDLE_DEPS "Always fetch and static-bundle zstd/zlib/lz4/brotli 
 # fetch); OFF leaves the slot to carquet_register_codec() and drops the
 # dependency (libbrotli's encoder is noticeably larger than lz4 or zstd).
 option(CARQUET_ENABLE_BROTLI "Build the BROTLI codec (needs libbrotli; found or fetched)" ON)
+# LZ4 / LZ4_RAW (Parquet codecs 5 and 7). OFF: no liblz4 lookup, fetch or link; both codecs then report
+# CARQUET_ERROR_UNSUPPORTED_CODEC (added by MMseqs2 util/update_carquet.sh).
+option(CARQUET_ENABLE_LZ4 "Build the LZ4 and LZ4_RAW codecs (needs liblz4; found or fetched)" ON)
 
 # Which zstd / zlib / lz4 carquet links, in order of precedence:
 #
@@ -286,6 +289,7 @@ else()
     set(ZLIB_INCLUDE_DIRS ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
 endif()
 
+if(CARQUET_ENABLE_LZ4)
 # Try to find system lz4 first, fetch if not found
 # Prefer CMake config (gives proper targets with full paths on all platforms)
 if(CARQUET_LZ4_TARGET)
@@ -369,6 +373,12 @@ if(NOT LZ4_FOUND)
     set(BUILD_SHARED_LIBS ${_saved_BSL} CACHE BOOL "" FORCE)
     set(LZ4_LIBRARIES lz4_static)
     set(LZ4_INCLUDE_DIRS ${lz4_SOURCE_DIR}/lib)
+endif()
+else()
+    message(STATUS "LZ4 codecs disabled (CARQUET_ENABLE_LZ4=OFF)")
+    set(LZ4_LIBRARIES "")
+    set(LZ4_INCLUDE_DIRS "")
+    set(LZ4_FOUND FALSE)
 endif()
 
 # Compiler detection
@@ -721,6 +731,9 @@ target_include_directories(carquet
 )
 if(BROTLI_LIBRARIES)
     target_compile_definitions(carquet PRIVATE CARQUET_HAVE_BROTLI=1)
+endif()
+if(LZ4_LIBRARIES)
+    target_compile_definitions(carquet PRIVATE CARQUET_HAVE_LZ4=1)
 endif()
 
 # MSVC: the library itself is held to /W4 with the truncation warnings
@@ -1307,7 +1320,10 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     # system link names are assumed — correct for system/distro installs, but
     # not for CARQUET_BUNDLE_DEPS/FetchContent artifacts whose archives carry
     # mangled names (those are meant for CMake export consumption, not .pc).
-    set(CARQUET_PC_PRIVATE_LIBS "-lzstd -lz -llz4")
+    set(CARQUET_PC_PRIVATE_LIBS "-lzstd -lz")
+    if(LZ4_LIBRARIES)
+        string(APPEND CARQUET_PC_PRIVATE_LIBS " -llz4")
+    endif()
     if(BROTLI_LIBRARIES)
         string(APPEND CARQUET_PC_PRIVATE_LIBS " -lbrotlienc -lbrotlidec -lbrotlicommon")
     endif()

@@ -222,7 +222,7 @@ Parameters::Parameters():
         PARAM_WRITE_LOOKUP(PARAM_WRITE_LOOKUP_ID, "--write-lookup", "Write lookup file", "write .lookup file containing mapping from internal id, fasta id and file number", typeid(int), (void *) &writeLookup, "^[0-1]{1}", MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_HEADER_FILE(PARAM_USE_HEADER_FILE_ID, "--use-header-file", "Use header DB", "use the sequence header DB instead of the body to map the entry keys", typeid(bool), (void *) &useHeaderFile, ""),
         // parquet output (createtsv, convertalis)
-        PARAM_PARQUET_COMPRESSION(PARAM_PARQUET_COMPRESSION_ID, "--parquet-compression", "Parquet compression", "Compression codec:\n0: uncompressed\n1: zstd\n2: snappy\n3: gzip\n4: lz4", typeid(int), (void *) &parquetCompression, "^[0-4]{1}$"),
+        PARAM_PARQUET_COMPRESSION(PARAM_PARQUET_COMPRESSION_ID, "--parquet-compression", "Parquet compression", "Compression codec:\n0: uncompressed\n1: zstd\n2: snappy\n3: gzip", typeid(int), (void *) &parquetCompression, "^[0-3]{1}$"),
         PARAM_PARQUET_COMPRESSION_LEVEL(PARAM_PARQUET_COMPRESSION_LEVEL_ID, "--parquet-compression-level", "Parquet compression level", "Compression level of the codec (zstd: 1-22, gzip: 1-9)", typeid(int), (void *) &parquetCompressionLevel, "^[0-9]{1,2}$"),
         PARAM_PARQUET_ROW_GROUP_SIZE(PARAM_PARQUET_ROW_GROUP_SIZE_ID, "--parquet-row-group-size", "Parquet row group size", "Uncompressed row group size, e.g. 64M, 128M, 1G", typeid(ByteParser), (void *) &parquetRowGroupSize, "^[1-9]{1}[0-9]*(B|K|M|G|T)?$"),
         // setextendeddbtype

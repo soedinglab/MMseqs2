@@ -157,12 +157,10 @@ int createtsv(int argc, const char **argv, const Command &command) {
 
     const size_t targetColumn = (par.targetTsvColumn == 0) ? SIZE_T_MAX :  par.targetTsvColumn - 1;
 
-    // all output lines of one result entry: appended to outputBuffer (tsv), or rows of parquetWriter (parquet);
-    // false if the query has no header (the entry is skipped)
     auto processEntry = [&](const DBKeyType queryKey, char *data, const size_t len, const unsigned int thread_idx,
                             std::string &outputBuffer, char *dbKey, const char **columnPointer, ParquetDBWriter *parquetWriter) {
-            size_t queryIndex;
-            char *headerData;
+            size_t queryIndex = 0;
+            char *headerData = NULL;
             if(needSET == false) {
                 queryIndex = queryDB->getId(queryKey);
                 headerData = queryDB->getData(queryIndex, thread_idx);

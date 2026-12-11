@@ -406,9 +406,7 @@ void ParquetDBWriter::close(){
 }
 
 ParquetDBWriter::WriterOptions ParquetDBWriter::writerOptionsFromParameters(const Parameters& par){
-    // 5 (brotli) is only offered when carquet is built with -DCARQUET_ENABLE_BROTLI=ON
-    static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY,
-                                 CARQUET_COMPRESSION_GZIP, CARQUET_COMPRESSION_LZ4_RAW, CARQUET_COMPRESSION_BROTLI};
+    static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY, CARQUET_COMPRESSION_GZIP};
     WriterOptions options;
     options.compression = codecs[par.parquetCompression];
     options.compressionLevel = par.parquetCompressionLevel;
@@ -749,7 +747,7 @@ std::vector<std::string> ParquetDBWriter::directoryPartNames(const std::string& 
     }
     std::vector<std::string> names;
     for (size_t f = 0; f < files; f++) {
-        char buf[32];
+        char buf[48];   // "/part-" + up to 20 digits of size_t + ".parquet" + NUL
         snprintf(buf, sizeof(buf), "/part-%05zu.parquet", f);
         names.push_back(dir + buf);
     }

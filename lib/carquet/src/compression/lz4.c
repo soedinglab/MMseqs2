@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
+/* liblz4 is optional (added by MMseqs2 util/update_carquet.sh): without it (CARQUET_HAVE_LZ4 undefined,
+ * i.e. -DCARQUET_ENABLE_LZ4=OFF) LZ4 (codec 5) and LZ4_RAW (codec 7) report CARQUET_ERROR_UNSUPPORTED_CODEC. */
+#if defined(CARQUET_HAVE_LZ4)
 #include <lz4.h>
 
 /* ============================================================================
@@ -211,3 +214,41 @@ carquet_status_t carquet_lz4_hadoop_decompress(
     *dst_size = out_off;
     return CARQUET_OK;
 }
+
+#else /* !CARQUET_HAVE_LZ4 */
+
+carquet_status_t carquet_lz4_decompress(const uint8_t* src, size_t src_size, uint8_t* dst,
+                                        size_t dst_capacity, size_t* dst_size) {
+    (void)src; (void)src_size; (void)dst; (void)dst_capacity; (void)dst_size;
+    return CARQUET_ERROR_UNSUPPORTED_CODEC;
+}
+
+carquet_status_t carquet_lz4_compress(const uint8_t* src, size_t src_size, uint8_t* dst,
+                                      size_t dst_capacity, size_t* dst_size) {
+    (void)src; (void)src_size; (void)dst; (void)dst_capacity; (void)dst_size;
+    return CARQUET_ERROR_UNSUPPORTED_CODEC;
+}
+
+size_t carquet_lz4_compress_bound(size_t src_size) {
+    (void)src_size;
+    return 0;
+}
+
+size_t carquet_lz4_hadoop_compress_bound(size_t src_size) {
+    (void)src_size;
+    return 0;
+}
+
+carquet_status_t carquet_lz4_hadoop_compress(const uint8_t* src, size_t src_size, uint8_t* dst,
+                                             size_t dst_capacity, size_t* dst_size) {
+    (void)src; (void)src_size; (void)dst; (void)dst_capacity; (void)dst_size;
+    return CARQUET_ERROR_UNSUPPORTED_CODEC;
+}
+
+carquet_status_t carquet_lz4_hadoop_decompress(const uint8_t* src, size_t src_size, uint8_t* dst,
+                                               size_t dst_capacity, size_t* dst_size) {
+    (void)src; (void)src_size; (void)dst; (void)dst_capacity; (void)dst_size;
+    return CARQUET_ERROR_UNSUPPORTED_CODEC;
+}
+
+#endif /* CARQUET_HAVE_LZ4 */
