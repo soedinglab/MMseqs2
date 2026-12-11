@@ -713,7 +713,7 @@ static inline size_t entryLength(DBReader<DBKeyType>& reader, size_t id, const c
 static std::vector<size_t> splitByBytes(DBReader<DBKeyType>& reader, const std::vector<size_t>* order, size_t parts){
     std::vector<size_t> bounds(1, 0);
     const size_t n = reader.getSize();
-    const size_t target = reader.getTotalDataSize() / parts + 1;
+    const size_t target = reader.getDataSize() / parts + 1;
     size_t acc = 0;
     for (size_t i = 0; i < n && bounds.size() < parts; i++) {
         acc += reader.getEntryLen(order != NULL ? (*order)[i] : i);
@@ -787,7 +787,7 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const int so
     const size_t SUB_BYTES = 256ULL * 1024 * 1024;                // spillsort key sub-range
     const size_t WORKER_BYTES = 512ULL * 1024 * 1024;             // memory estimate per writer
 
-    const size_t rawBytes = reader.getTotalDataSize();
+    const size_t rawBytes = reader.getDataSize();
     const size_t entries = reader.getSize();
 
     int mode = sortMode;
