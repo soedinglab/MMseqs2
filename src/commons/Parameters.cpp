@@ -109,7 +109,7 @@ Parameters::Parameters():
         PARAM_GPU_SERVER(PARAM_GPU_SERVER_ID, "--gpu-server", "Use GPU server", "Use GPU server", typeid(int), (void *) &gpuServer, "^[0-1]{1}$", MMseqsParameter::COMMAND_COMMON),
         PARAM_GPU_SERVER_WAIT_TIMEOUT(PARAM_GPU_SERVER_WAIT_TIMEOUT_ID, "--gpu-server-wait-timeout", "Wait for GPU server", "Wait for GPU server for 0: don't wait -1: no wait limit: >0 this many seconds", typeid(int), (void *) &gpuServerWaitTimeout, "^-?[0-9]+", MMseqsParameter::COMMAND_COMMON),
         // convertalignments
-        PARAM_FORMAT_MODE(PARAM_FORMAT_MODE_ID, "--format-mode", "Alignment format", "Output format:\n0: BLAST-TAB\n1: SAM\n2: BLAST-TAB + query/db length\n3: Pretty HTML\n4: BLAST-TAB + column headers\nBLAST-TAB (0) and BLAST-TAB + column headers (4) support custom output formats (--format-output)", typeid(int), (void *) &formatAlignmentMode, "^[0-4]{1}$"),
+        PARAM_FORMAT_MODE(PARAM_FORMAT_MODE_ID, "--format-mode", "Alignment format", "Output format:\n0: BLAST-TAB\n1: SAM\n2: BLAST-TAB + query/db length\n3: Pretty HTML\n4: BLAST-TAB + column headers\n5: Parquet\nBLAST-TAB (0), BLAST-TAB + column headers (4) and Parquet (5) support custom output formats (--format-output)", typeid(int), (void *) &formatAlignmentMode, "^[0-5]{1}$"),
         PARAM_FORMAT_OUTPUT(PARAM_FORMAT_OUTPUT_ID, "--format-output", "Format alignment output", "Choose comma separated list of output columns from: query,target,evalue,gapopen,pident,fident,nident,qstart,qend,qlen\ntstart,tend,tlen,alnlen,raw,bits,cigar,qseq,tseq,qheader,theader,qaln,taln,qframe,tframe,mismatch,qcov,tcov\nqset,qsetid,tset,tsetid,taxid,taxname,taxlineage,qorfstart,qorfend,torfstart,torfend,ppos", typeid(std::string), (void *) &outfmt, ""),
         PARAM_DB_OUTPUT(PARAM_DB_OUTPUT_ID, "--db-output", "Database output", "Return a result DB instead of a text file", typeid(bool), (void *) &dbOut, "", MMseqsParameter::COMMAND_EXPERT),
         // --include-only-extendablediagonal
@@ -154,6 +154,7 @@ Parameters::Parameters():
         PARAM_FIRST_SEQ_REP_SEQ(PARAM_FIRST_SEQ_REP_SEQ_ID, "--first-seq-as-repr", "First sequence as representative", "Use the first sequence of the clustering result as representative sequence", typeid(bool), (void *) &firstSeqRepr, "", MMseqsParameter::COMMAND_MISC),
         PARAM_FULL_HEADER(PARAM_FULL_HEADER_ID, "--full-header", "Add full header", "Replace DB ID by its corresponding Full Header", typeid(bool), (void *) &fullHeader, ""),
         PARAM_IDX_SEQ_SRC(PARAM_IDX_SEQ_SRC_ID, "--idx-seq-src", "Sequence source", "0: auto, 1: split/translated sequences, 2: input sequences", typeid(int), (void *) &idxSeqSrc, "^[0-2]{1}$", MMseqsParameter::COMMAND_MISC),
+        PARAM_OUTPUT_FORMAT(PARAM_OUTPUT_FORMAT_ID, "--output-format", "Output format", "Output format:\n0: TSV\n1: Parquet", typeid(int), (void *) &outputFormat, "^[0-1]{1}$"),
 
         // result2stats
         PARAM_STAT(PARAM_STAT_ID, "--stat", "Statistics to be computed", "One of: linecount, mean, min, max, doolittle, charges, seqlen, firstline", typeid(std::string), (void *) &stat, ""),
@@ -221,6 +222,10 @@ Parameters::Parameters():
         PARAM_SHUFFLE(PARAM_SHUFFLE_ID, "--shuffle", "Shuffle input database", "Shuffle input database", typeid(bool), (void *) &shuffleDatabase, ""),
         PARAM_WRITE_LOOKUP(PARAM_WRITE_LOOKUP_ID, "--write-lookup", "Write lookup file", "write .lookup file containing mapping from internal id, fasta id and file number", typeid(int), (void *) &writeLookup, "^[0-1]{1}", MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_HEADER_FILE(PARAM_USE_HEADER_FILE_ID, "--use-header-file", "Use header DB", "use the sequence header DB instead of the body to map the entry keys", typeid(bool), (void *) &useHeaderFile, ""),
+        // parquet output (createtsv, convertalis)
+        PARAM_PARQUET_COMPRESSION(PARAM_PARQUET_COMPRESSION_ID, "--parquet-compression", "Parquet compression", "Compression codec:\n0: uncompressed\n1: zstd\n2: snappy\n3: gzip", typeid(int), (void *) &parquetCompression, "^[0-3]{1}$"),
+        PARAM_PARQUET_COMPRESSION_LEVEL(PARAM_PARQUET_COMPRESSION_LEVEL_ID, "--parquet-compression-level", "Parquet compression level", "Compression level of the codec (zstd: 1-22, gzip: 1-9)", typeid(int), (void *) &parquetCompressionLevel, "^[0-9]{1,2}$"),
+        PARAM_PARQUET_ROW_GROUP_SIZE(PARAM_PARQUET_ROW_GROUP_SIZE_ID, "--parquet-row-group-size", "Parquet row group size", "Uncompressed row group size, e.g. 64M, 128M, 1G", typeid(ByteParser), (void *) &parquetRowGroupSize, "^[1-9]{1}[0-9]*(B|K|M|G|T)?$"),
         // setextendeddbtype
         PARAM_EXTENDED_DBTYPE(PARAM_EXTENDED_DBTYPE_ID, "--extended-dbtype", "Extended dbtype", "Set extended dbtype 1: compressed, 2: need src, 4: context pseudoe cnts", typeid(int), (void *) &extendedDbtype, "^[0-4]{1}"),
         // splitsequence
@@ -651,6 +656,10 @@ Parameters::Parameters():
     createtsv.push_back(&PARAM_FULL_HEADER);
     createtsv.push_back(&PARAM_IDX_SEQ_SRC);
     createtsv.push_back(&PARAM_DB_OUTPUT);
+    createtsv.push_back(&PARAM_OUTPUT_FORMAT);
+    createtsv.push_back(&PARAM_PARQUET_COMPRESSION);
+    createtsv.push_back(&PARAM_PARQUET_COMPRESSION_LEVEL);
+    createtsv.push_back(&PARAM_PARQUET_ROW_GROUP_SIZE);
     createtsv.push_back(&PARAM_PRELOAD_MODE);
     createtsv.push_back(&PARAM_THREADS);
     createtsv.push_back(&PARAM_COMPRESSED);
@@ -673,6 +682,9 @@ Parameters::Parameters():
     convertalignments.push_back(&PARAM_DB_OUTPUT);
     convertalignments.push_back(&PARAM_PRELOAD_MODE);
     convertalignments.push_back(&PARAM_SEARCH_TYPE);
+    convertalignments.push_back(&PARAM_PARQUET_COMPRESSION);
+    convertalignments.push_back(&PARAM_PARQUET_COMPRESSION_LEVEL);
+    convertalignments.push_back(&PARAM_PARQUET_ROW_GROUP_SIZE);
     convertalignments.push_back(&PARAM_THREADS);
     convertalignments.push_back(&PARAM_COMPRESSED);
     convertalignments.push_back(&PARAM_V);
@@ -929,6 +941,7 @@ Parameters::Parameters():
     // convert2fasta
     convert2fasta.push_back(&PARAM_USE_HEADER_FILE);
     convert2fasta.push_back(&PARAM_V);
+
 
     // result2flat
     result2flat.push_back(&PARAM_USE_HEADER);
@@ -2717,6 +2730,11 @@ void Parameters::setDefaults() {
     // convert2fasta
     useHeaderFile = false;
 
+    // parquet output (createtsv, convertalis)
+    parquetCompression = 1;
+    parquetCompressionLevel = 3;
+    parquetRowGroupSize = 128 * 1024 * 1024;
+
     // result2flat
     useHeader = false;
 
@@ -2825,6 +2843,7 @@ void Parameters::setDefaults() {
     fullHeader = false;
     idxSeqSrc = 0;
     targetTsvColumn = 1;
+    outputFormat = OUTPUT_FORMAT_TSV;
 
     // createtaxdb
     taxMappingFile = "";

@@ -143,6 +143,11 @@ public:
     static const int FORMAT_ALIGNMENT_BLAST_WITH_LEN = 2;
     static const int FORMAT_ALIGNMENT_HTML = 3;
     static const int FORMAT_ALIGNMENT_BLAST_TAB_WITH_HEADERS = 4;
+    static const int FORMAT_ALIGNMENT_BLAST_TAB_AS_PARQUET = 5;
+
+    // createtsv output format
+    static const int OUTPUT_FORMAT_TSV = 0;
+    static const int OUTPUT_FORMAT_PARQUET = 1;
 
     // result2msa
     static const int FORMAT_MSA_CA3M = 0;
@@ -576,6 +581,7 @@ public:
     int idxSeqSrc;
     bool fullHeader;
     size_t targetTsvColumn;
+    int outputFormat;
 
     //result2stats
     std::string stat;
@@ -621,6 +627,11 @@ public:
 
     // convert2fasta
     bool useHeaderFile;
+
+    // parquet output (createtsv, convertalis)
+    int parquetCompression;
+    int parquetCompressionLevel;
+    size_t parquetRowGroupSize;
     int writeLookup;
 
     // result2flat
@@ -947,6 +958,7 @@ public:
     PARAMETER(PARAM_FIRST_SEQ_REP_SEQ)
     PARAMETER(PARAM_FULL_HEADER)
     PARAMETER(PARAM_IDX_SEQ_SRC)
+    PARAMETER(PARAM_OUTPUT_FORMAT)
 
     // result2stat
     PARAMETER(PARAM_STAT)
@@ -1022,6 +1034,11 @@ public:
 
     // convert2fasta
     PARAMETER(PARAM_USE_HEADER_FILE)
+
+    // parquet output (createtsv, convertalis)
+    PARAMETER(PARAM_PARQUET_COMPRESSION)
+    PARAMETER(PARAM_PARQUET_COMPRESSION_LEVEL)
+    PARAMETER(PARAM_PARQUET_ROW_GROUP_SIZE)
 
     // setextendedbtype
     PARAMETER(PARAM_EXTENDED_DBTYPE)
