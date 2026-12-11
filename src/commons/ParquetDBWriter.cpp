@@ -25,6 +25,7 @@
 
 
 #include <carquet/include/carquet/carquet.h>
+const size_t ParquetDBWriter::DEFAULT_FLUSH_BYTES;
 
 
 void ParquetDBWriter::checkStatus(const std::string& message){
