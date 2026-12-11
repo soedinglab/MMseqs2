@@ -63,7 +63,6 @@ public:
     static void writeDbAsParquet(DBReader<DBKeyType>& reader, const int sortMode, const int threads,
                                  const WriterOptions& options, const ConvertHooks& hooks);
     static std::vector<std::string> directoryPartNames(const std::string& dir, const size_t files);
-    static void removeNumberedParquet(const std::string& dir, const std::string& prefix);
     static constexpr const char* DBTYPE_METADATA_KEY = "mmseqs.dbtype";
 
     void init(const char* resultFile, const std::vector<int>& outcodes);

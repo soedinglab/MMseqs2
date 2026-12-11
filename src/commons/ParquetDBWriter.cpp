@@ -756,30 +756,6 @@ std::vector<std::string> ParquetDBWriter::directoryPartNames(const std::string& 
     return names;
 }
 
-void ParquetDBWriter::removeNumberedParquet(const std::string& dir, const std::string& prefix){
-    DIR* d = opendir(dir.c_str());
-    if (d == NULL) {
-        return;
-    }
-    struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
-        const std::string name = ent->d_name;
-        if (name.size() <= prefix.size() + 1 || name.compare(0, prefix.size() + 1, prefix + "_") != 0) {
-            continue;
-        }
-        size_t p = prefix.size() + 1;
-        const size_t digits = p;
-        while (p < name.size() && isdigit(name[p])) {
-            p++;
-        }
-        const std::string rest = name.substr(p);
-        if (p > digits && (rest == ".parquet" || rest == ".parquet.tmp")) {
-            FileUtil::remove((dir + "/" + name).c_str());
-        }
-    }
-    closedir(d);
-}
-
 void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const int sortMode, const int threads,
                                        const WriterOptions& options, const ConvertHooks& hooks){
     const size_t TARGET_FILE_BYTES = 2ULL * 1024 * 1024 * 1024;   // raw DB bytes per output file

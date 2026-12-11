@@ -1056,18 +1056,9 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     };
 
     if (isParquet) {
-        const std::string dir = FileUtil::dirName(par.db4);
-        const std::string base = FileUtil::baseName(par.db4);
-        const size_t lastdot = base.find_last_of(".");
-        const std::string noExtension = (lastdot == std::string::npos) ? base : base.substr(0, lastdot);
         ParquetDBWriter::ConvertHooks hooks;
         hooks.partNames = [&](size_t files) {
-            ParquetDBWriter::removeNumberedParquet(dir, noExtension);
-            std::vector<std::string> names;
-            for (size_t f = 0; f < files; f++) {
-                names.push_back(dir + "/" + noExtension + "_" + std::to_string(f) + ".parquet");
-            }
-            return names;
+            return ParquetDBWriter::directoryPartNames(par.db4, files);
         };
         hooks.openPart = [&](ParquetDBWriter& writer, const std::string& file) {
             writer.init(file.c_str(), outcodes);
