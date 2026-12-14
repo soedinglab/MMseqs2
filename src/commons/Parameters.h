@@ -729,7 +729,6 @@ public:
     double reclassifyPriorMass;
     int reclassifyMaxIterations;
     double reclassifyTolerance;
-    int abundanceMinReads;
     int reclassifyTaxonomy;
     double abundanceLcaThreshold;
 
@@ -737,6 +736,7 @@ public:
     int emRefGroup;
     std::string emTargetGroups;
     int emMatePair;
+    float emFilterBreadth;
 
     // for modules that should handle -h themselves
     bool help;
@@ -1100,13 +1100,13 @@ public:
     PARAMETER(PARAM_RECLASSIFY_PRIOR_MASS)
     PARAMETER(PARAM_RECLASSIFY_MAX_ITER)
     PARAMETER(PARAM_RECLASSIFY_TOL)
-    PARAMETER(PARAM_ABUNDANCE_MIN_READS)
     PARAMETER(PARAM_RECLASSIFY_TAXONOMY)
     PARAMETER(PARAM_ABUNDANCE_LCA_THRESHOLD)
     // em / em-abundance: genomes and mate pairs
     PARAMETER(PARAM_EM_REF_GROUP)
     PARAMETER(PARAM_EM_TARGET_GROUPS)
     PARAMETER(PARAM_EM_MATE_PAIR)
+    PARAMETER(PARAM_EM_FILTER_BREADTH)
 
     // for modules that should handle -h themselves
     PARAMETER(PARAM_HELP)

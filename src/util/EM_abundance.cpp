@@ -9,6 +9,7 @@
 #include "MappingReader.h"
 #include "FastSort.h"
 #include "EMCoverage.h"
+#include "EMTargetGroups.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +25,7 @@
 namespace {
 
 struct HitData {
-    // per query: the reads with >= 1 hit.  The filter rounds compact deleted reads away, so after
+    // per query: the reads with >= 1 hit.  The filter compacts deleted reads away, so after
     // filtering these are the surviving reads only.
     std::vector<unsigned int> queryKey;
     std::vector<size_t> queryOffset;          // queryCount + 1 entries
@@ -39,12 +40,21 @@ struct HitData {
     // per target
     std::vector<unsigned int> targetKey;      // sorted, unique
     std::vector<unsigned int> targetLength;   // dbLen
-    std::vector<double> abundance;            // theta_t
-    std::vector<size_t> topHitReads;          // reads whose top hit (highest posterior) is the target
-    std::vector<double> expectedReads;        // sum of the posteriors on the target
-    std::vector<char> dropped;                // removed by --min-reads
-    std::vector<int> droppedRound;            // filter round that removed it (0 = kept)
+    std::vector<double> abundance;            // read mass of the target
+    std::vector<double> readMass;             // posterior mass of the EM's final E-step
 
+    // --ref-group 1: the unit of abundance is a group of targets (--target-groups), not a target.
+    // Empty without --ref-group.  Groups that the alignments never hit are kept (named groups) but not reported.
+    std::vector<unsigned int> targetGroup;    // dense target -> group
+    std::vector<std::string> groupName;       // "" = a target in no group, its own group (named by the target)
+    std::vector<int> groupOwnTarget;          // dense target of such an own group, -1 for named groups
+    std::vector<double> groupLength;          // summed length of the group's targets over the WHOLE target DB
+    std::vector<size_t> groupDbTargets;       // targets of the group in the target DB
+    std::vector<double> groupMass;            // read mass of the group (sum of its targets')
+    std::vector<unsigned int> groupOfKey;     // target DB key -> named group (NONE = in no group), for the members file
+    std::vector<unsigned int> lengthOfKey;    // target DB key -> sequence length
+
+    bool grouped() const { return !targetGroup.empty(); }
     size_t queryCount() const { return queryOffset.empty() ? 0 : (queryOffset.size() - 1); }
     size_t hitCount() const { return hitTarget.size(); }
     size_t targetCount() const { return targetKey.size(); }
@@ -54,15 +64,32 @@ struct TargetStats {
     unsigned int key;
     unsigned int targetLength;
     double abundance;
-    size_t topHitReads;
-    double expectedReads;
-    bool dropped;
-    int droppedRound;
+    double readMass;
     // Posterior-weighted coverage, using the EM assignment probabilities gamma_qt.
     //   coverageDepth     = mean expected read depth over the target = (1/L) * sum_p depth_p
     //   coveredLength     = expected number of covered residues = sum_p [1 - prod_hits(1 - gamma)]
     //   breadth           = coveredLength / L  (derived at write time)
     //   coverageEvenness  = how uniformly that depth is spread over the target (EMCoverage::evenness)
+    double coverageDepth;
+    double coveredLength;
+    double coverageEvenness;
+    double depthSum;            // sum_p depth_p     (for the group aggregates)
+    double depthSqSum;          // sum_p depth_p^2
+};
+
+// --ref-group 1: one row per group, aggregated over the group's targets.
+//   readMass       = sum of the posteriors of all hits on the group's targets (EM read mass)
+//   abundance      = readMass scaled to 100 over the groups
+//   coverageDepth  = sum_p depth_p / groupLength   (positions of all the group's targets, hit or not)
+//   coveredLength  = sum of the targets' expected covered residues; breadth = coveredLength / groupLength
+//   evenness       = (sum depth)^2 / (groupLength * sum depth^2), the target formula over the concatenated group
+struct GroupStats {
+    unsigned int group;
+    double groupLength;
+    size_t dbTargets;
+    size_t hitTargets;
+    double abundance;
+    double readMass;
     double coverageDepth;
     double coveredLength;
     double coverageEvenness;
@@ -77,7 +104,6 @@ struct ReclassTaxContext {
     bool hasBacktrace;          // input records carry a backtrace column
     bool hasOrfPosition;        // input records carry the ORF position columns
     std::vector<unsigned int> emptyQueryKey;    // queries of the input DB without any hit
-    std::vector<unsigned int> deletedQueryKey;  // reads deleted by the filter (their top hit was removed)
 
     ReclassTaxContext() : hitCount(0), backtraceHitCount(0), reverseStrandHits(0), hasBacktrace(false),
                           hasOrfPosition(false) {}
@@ -264,10 +290,7 @@ static void loadAlignmentDb(DBReader<unsigned int> &reader, ReclassTaxContext &c
     }
     const size_t targetCount = hits.targetKey.size();
     hits.abundance.assign(targetCount, 0.0);
-    hits.topHitReads.assign(targetCount, 0);
-    hits.expectedReads.assign(targetCount, 0.0);
-    hits.dropped.assign(targetCount, 0);
-    hits.droppedRound.assign(targetCount, 0);
+    hits.readMass.assign(targetCount, 0.0);
 
 #pragma omp parallel for schedule(static) num_threads(nThreads)
     for (size_t h = 0; h < hitCount; ++h) {
@@ -346,172 +369,23 @@ static void reportInputDiagnostics(const ReclassTaxContext &ctx) {
 }
 
 
-// ------------------------------------------------------------------ target filter
-// The top hit of a read: highest posterior, then highest score, then Matcher::compareHits.
-static size_t topHitOf(const HitData &hits, size_t q) {
-    const size_t begin = hits.queryOffset[q];
-    const size_t end = hits.queryOffset[q + 1];
-    size_t best = begin;
-    for (size_t h = begin + 1; h < end; ++h) {
-        if (hits.hitPosterior[h] > hits.hitPosterior[best]) {
-            best = h;
-        } else if (hits.hitPosterior[h] == hits.hitPosterior[best]) {
-            if (hits.hitResult[h].score > hits.hitResult[best].score) {
-                best = h;
-            } else if (hits.hitResult[h].score == hits.hitResult[best].score
-                       && Matcher::compareHits(hits.hitResult[h], hits.hitResult[best])) {
-                best = h;
-            }
-        }
-    }
-    return best;
-}
-
-// Per target: the number of reads whose top hit it is, and the expected read count (sum of gamma).
-static void computeSupport(HitData &hits, std::vector<size_t> &top, int threads) {
-    (void)threads;
-    const size_t queryCount = hits.queryCount();
+// ------------------------------------------------------------------ read mass
+// Read mass of every target: the reads the final EM abundance gives the target by posterior, sum_q gamma_qt.
+// 'mmseqs em' runs one more E-step at its final theta and writes those gamma into column 3, so the sum of
+// column 3 is that E-step's posterior mass: theta's own share of the reads without the uniform prior
+// (--prior-mass).  With --ref-group 1 the read mass of a group is the sum of its targets'.
+static void computeReadMass(HitData &hits) {
     const size_t targetCount = hits.targetCount();
-    top.resize(queryCount);
-#pragma omp parallel for schedule(static) num_threads(usableThreads(threads))
-    for (size_t q = 0; q < queryCount; ++q) {
-        top[q] = topHitOf(hits, q);
+    hits.readMass.assign(targetCount, 0.0);
+    for (size_t h = 0; h < hits.hitCount(); ++h) {
+        hits.readMass[hits.hitTarget[h]] += hits.hitPosterior[h];
     }
-    hits.topHitReads.assign(targetCount, 0);
-    hits.expectedReads.assign(targetCount, 0.0);
-    for (size_t q = 0; q < queryCount; ++q) {
-        hits.topHitReads[hits.hitTarget[top[q]]] += 1;
-        for (size_t h = hits.queryOffset[q]; h < hits.queryOffset[q + 1]; ++h) {
-            hits.expectedReads[hits.hitTarget[h]] += hits.hitPosterior[h];
-        }
-    }
-}
-
-// --min-reads.  A target that is the top hit of fewer than minReads reads is removed together with
-// those reads (deleted, never re-assigned to their second-best target); the hits of the surviving
-// reads on removed targets are dropped and their posteriors renormalised.  Removing reads changes
-// the support of the other targets (their secondary mass is gone and the read pool shrank), so the
-// pass is repeated until every remaining target is the top hit of at least minReads reads.
-static void filterTargets(ReclassTaxContext &ctx, int minReads, int threads) {
-    HitData &hits = ctx.hits;
-    const size_t targetCount = hits.targetCount();
-    const size_t initialQueries = hits.queryCount();
-    const size_t initialHits = hits.hitCount();
-    std::vector<size_t> top;
-    std::vector<size_t> savedTop(targetCount, 0);      // support of a removed target at removal time
-    std::vector<double> savedExp(targetCount, 0.0);
-    size_t removedTargets = 0;
-    int round = 0;
-    const int maxRounds = 1000;
-    while (true) {
-        computeSupport(hits, top, threads);
-        const size_t queryCount = hits.queryCount();
-        std::vector<char> dropNow(targetCount, 0);
-        size_t byReads = 0;
+    hits.abundance = hits.readMass;            // convertAbundanceToPercent scales it to 100
+    if (hits.grouped()) {
+        hits.groupMass.assign(hits.groupLength.size(), 0.0);
         for (size_t t = 0; t < targetCount; ++t) {
-            if (hits.dropped[t] || minReads <= 0) {
-                continue;
-            }
-            if (hits.topHitReads[t] < static_cast<size_t>(minReads)) {
-                dropNow[t] = 1;
-                hits.dropped[t] = 1;
-                hits.droppedRound[t] = round + 1;
-                savedTop[t] = hits.topHitReads[t];
-                savedExp[t] = hits.expectedReads[t];
-                ++byReads;
-            }
+            hits.groupMass[hits.targetGroup[t]] += hits.readMass[t];
         }
-        if (byReads == 0 || round >= maxRounds) {
-            break;
-        }
-        ++round;
-        removedTargets += byReads;
-
-        // in-place compaction: reads whose top hit was removed go, hits on removed targets go
-        size_t writeHit = 0;
-        size_t writeQuery = 0;
-        size_t deletedReads = 0;
-        std::vector<size_t> newOffset;
-        newOffset.reserve(queryCount + 1);
-        newOffset.push_back(0);
-        for (size_t q = 0; q < queryCount; ++q) {
-            const size_t begin = hits.queryOffset[q];
-            const size_t end = hits.queryOffset[q + 1];
-            if (dropNow[hits.hitTarget[top[q]]]) {
-                ctx.deletedQueryKey.push_back(hits.queryKey[q]);
-                ++deletedReads;
-                continue;
-            }
-            const size_t first = writeHit;
-            double mass = 0.0;
-            for (size_t h = begin; h < end; ++h) {
-                if (hits.dropped[hits.hitTarget[h]]) {
-                    continue;
-                }
-                if (writeHit != h) {
-                    hits.hitTarget[writeHit] = hits.hitTarget[h];
-                    hits.hitPosterior[writeHit] = hits.hitPosterior[h];
-                    hits.hitResult[writeHit] = std::move(hits.hitResult[h]);
-                }
-                mass += hits.hitPosterior[writeHit];
-                ++writeHit;
-            }
-            if (mass > 0.0) {
-                for (size_t h = first; h < writeHit; ++h) {
-                    hits.hitPosterior[h] /= mass;
-                }
-            }
-            hits.queryKey[writeQuery] = hits.queryKey[q];
-            ++writeQuery;
-            newOffset.push_back(writeHit);
-        }
-        hits.queryKey.resize(writeQuery);
-        hits.queryOffset.swap(newOffset);
-        hits.hitTarget.resize(writeHit);
-        hits.hitPosterior.resize(writeHit);
-        hits.hitResult.resize(writeHit);
-
-        Debug(Debug::INFO) << "Filter round " << round << ": removed " << byReads
-                           << " targets with < " << minReads << " top-hit reads and the "
-                           << deletedReads << " reads whose top hit they were; "
-                           << hits.queryCount() << " reads and " << hits.hitCount() << " hits remain.\n";
-    }
-    if (round >= maxRounds) {
-        Debug(Debug::WARNING) << "Target filter stopped after " << maxRounds << " rounds.\n";
-    }
-    for (size_t t = 0; t < targetCount; ++t) {
-        if (hits.dropped[t]) {
-            hits.topHitReads[t] = savedTop[t];
-            hits.expectedReads[t] = savedExp[t];
-        }
-    }
-    const size_t keptTargets = targetCount - removedTargets;
-    Debug(Debug::INFO) << "--min-reads " << minReads << ": " << removedTargets << " of " << targetCount
-                       << " targets removed in " << round << " round(s), " << keptTargets << " kept; "
-                       << ctx.deletedQueryKey.size() << " of " << initialQueries << " reads deleted, "
-                       << (initialHits - hits.hitCount()) << " of " << initialHits << " hits dropped.\n";
-    if (keptTargets == 0 && targetCount > 0) {
-        warningBanner("The filter removed every target.",
-                      "           --min-reads " + SSTR(minReads) + " is above the top-hit read count of\n"
-                      "           every target, so nothing is left to report.\n");
-    }
-}
-
-
-static void computeAbundanceFromPosterior(HitData &hits, const TargetHitIndex &byTarget, int threads) {
-    (void)threads;  // only read by the num_threads() clause, which vanishes without OPENMP
-    const size_t targetCount = hits.targetCount();
-    const size_t queryCount = hits.queryCount();
-    const double denom = (queryCount > 0) ? static_cast<double>(queryCount) : 1.0;
-    hits.abundance.assign(targetCount, 0.0);
-
-#pragma omp parallel for schedule(dynamic, 256) num_threads(usableThreads(threads))
-    for (size_t t = 0; t < targetCount; ++t) {
-        double mass = 0.0;
-        for (size_t g = byTarget.offset[t]; g < byTarget.offset[t + 1]; ++g) {
-            mass += hits.hitPosterior[byTarget.hit[g]];
-        }
-        hits.abundance[t] = mass / denom;
     }
 }
 
@@ -534,14 +408,13 @@ static std::vector<TargetStats> collectTargetStats(const ReclassTaxContext &ctx,
         stats.key = hits.targetKey[t];
         stats.targetLength = hits.targetLength[t];
         stats.abundance = hits.abundance[t];
-        stats.topHitReads = hits.topHitReads[t];
-        stats.expectedReads = hits.expectedReads[t];
-        stats.dropped = (hits.dropped[t] != 0);
-        stats.droppedRound = hits.droppedRound[t];
+        stats.readMass = hits.readMass[t];
         stats.coverageDepth = 0.0;
         stats.coveredLength = 0.0;
         stats.coverageEvenness = 0.0;
-        if (stats.targetLength == 0 || stats.dropped) {
+        stats.depthSum = 0.0;
+        stats.depthSqSum = 0.0;
+        if (stats.targetLength == 0) {
             continue;
         }
         // notCov[p] = prod over hits covering p of (1 - gamma); starts at 1 (uncovered).
@@ -564,18 +437,16 @@ static std::vector<TargetStats> collectTargetStats(const ReclassTaxContext &ctx,
         stats.coveredLength = EMCoverage::expectedCoveredLength(notCov);
         stats.coverageDepth = EMCoverage::meanDepth(depth);
         stats.coverageEvenness = EMCoverage::evenness(depth);
+        for (size_t p = 0; p < depth.size(); ++p) {
+            stats.depthSum += depth[p];
+            stats.depthSqSum += depth[p] * depth[p];
+        }
     }
 
-    // kept targets by abundance, then the removed ones by their support at removal time
+    // by abundance (read mass)
     std::sort(out.begin(), out.end(), [](const TargetStats &lhs, const TargetStats &rhs) {
-        if (lhs.dropped != rhs.dropped) {
-            return lhs.dropped < rhs.dropped;
-        }
-        if (lhs.abundance != rhs.abundance) {
-            return lhs.abundance > rhs.abundance;
-        }
-        if (lhs.topHitReads != rhs.topHitReads) {
-            return lhs.topHitReads > rhs.topHitReads;
+        if (lhs.readMass != rhs.readMass) {
+            return lhs.readMass > rhs.readMass;
         }
         return lhs.key < rhs.key;
     });
@@ -589,13 +460,11 @@ static double clamp01(double value) {
 static void convertAbundanceToPercent(std::vector<TargetStats> &stats) {
     double total = 0.0;
     for (size_t i = 0; i < stats.size(); ++i) {
-        if (stats[i].dropped == false) {
-            total += stats[i].abundance;
-        }
+        total += stats[i].abundance;
     }
 
     for (size_t i = 0; i < stats.size(); ++i) {
-        if (stats[i].dropped || total <= 0.0) {
+        if (total <= 0.0) {
             stats[i].abundance = 0.0;
         } else {
             stats[i].abundance = 100.0 * (stats[i].abundance / total);
@@ -620,15 +489,13 @@ static std::string identifierForKey(DBReader<unsigned int> &headerReader, unsign
     return parsed.empty() ? SSTR(key) : parsed;
 }
 
-// abundance_pct of the kept targets sums to 100 over the surviving reads.  A removed target is
-// listed with Drop=y, abundance_pct 0 and the support (reads_top_hit, reads_expected) it had in the
-// round that removed it, so the reason for the removal stays visible.
+// abundance_pct = read mass of a target (sum of its EM posteriors), scaled to sum to 100 over the targets.
 static void writeProteinStats(const std::vector<TargetStats> &stats,
                               DBReader<unsigned int> &targetHeaderReader,
                               const std::string &path) {
     FILE *handle = FileUtil::openFileOrDie(path.c_str(), "w", false);
-    fputs("target_key\ttarget_id\tabundance_pct\treads_top_hit\treads_expected\tcoverage_depth\tbreadth_of_coverage\t"
-          "coverage_evenness\tDrop(y/n)\tdrop_round\tcovered_length\ttarget_length\n", handle);
+    fputs("target_key\ttarget_id\tabundance_pct\tcoverage_depth\tbreadth_of_coverage\t"
+          "coverage_evenness\tcovered_length\ttarget_length\n", handle);
 
     for (size_t i = 0; i < stats.size(); ++i) {
         const unsigned int key = stats[i].key;
@@ -639,22 +506,212 @@ static void writeProteinStats(const std::vector<TargetStats> &stats,
                 ? coveredLength / static_cast<double>(stats[i].targetLength)
                 : 0.0;
 
-        fprintf(handle, "%u\t%s\t%.12g\t%zu\t%.12g\t%.12g\t%.12g\t%.12g\t%s\t%d\t%.12g\t%u\n",
+        fprintf(handle, "%u\t%s\t%.12g\t%.12g\t%.12g\t%.12g\t%.12g\t%u\n",
                 key,
                 targetId.c_str(),
                 stats[i].abundance,
-                stats[i].topHitReads,
-                stats[i].expectedReads,
                 stats[i].coverageDepth,
                 breadthOfCoverage,
                 stats[i].coverageEvenness,
-                stats[i].dropped ? "y" : "n",
-                stats[i].droppedRound,
                 coveredLength,
                 stats[i].targetLength);
     }
 
     fclose(handle);
+}
+
+// --ref-group 1: the target rows summed into one row per group that has at least one hit.
+static std::vector<GroupStats> collectGroupStats(const HitData &hits, const std::vector<TargetStats> &targets) {
+    const size_t G = hits.groupLength.size();
+    std::vector<GroupStats> g(G);
+    std::vector<double> depthSum(G, 0.0), depthSqSum(G, 0.0);
+    std::vector<char> seen(G, 0);
+    for (size_t i = 0; i < G; ++i) {
+        g[i].group = static_cast<unsigned int>(i);
+        g[i].groupLength = hits.groupLength[i];
+        g[i].dbTargets = hits.groupDbTargets[i];
+        g[i].hitTargets = 0;
+        g[i].readMass = hits.groupMass.empty() ? 0.0 : hits.groupMass[i];
+        g[i].abundance = g[i].readMass;
+        g[i].coverageDepth = g[i].coveredLength = g[i].coverageEvenness = 0.0;
+    }
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const std::vector<unsigned int>::const_iterator it =
+                std::lower_bound(hits.targetKey.begin(), hits.targetKey.end(), targets[i].key);
+        const unsigned int grp = hits.targetGroup[static_cast<size_t>(it - hits.targetKey.begin())];
+        seen[grp] = 1;
+        g[grp].hitTargets += 1;
+        g[grp].coveredLength += targets[i].coveredLength;
+        depthSum[grp] += targets[i].depthSum;
+        depthSqSum[grp] += targets[i].depthSqSum;
+    }
+    std::vector<GroupStats> out;
+    for (size_t i = 0; i < G; ++i) {
+        if (!seen[i]) {
+            continue;
+        }
+        const double L = std::max(1.0, g[i].groupLength);
+        g[i].coverageDepth = depthSum[i] / L;
+        g[i].coverageEvenness = (depthSqSum[i] > 0.0) ? EMCoverage::clampUnit(depthSum[i] * depthSum[i] / (L * depthSqSum[i])) : 0.0;
+        out.push_back(g[i]);
+    }
+    double total = 0.0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        total += out[i].abundance;
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i].abundance = (total <= 0.0) ? 0.0 : 100.0 * out[i].abundance / total;
+    }
+    std::sort(out.begin(), out.end(), [](const GroupStats &a, const GroupStats &b) {
+        if (a.readMass != b.readMass) {
+            return a.readMass > b.readMass;
+        }
+        return a.group < b.group;
+    });
+    return out;
+}
+
+static void writeGroupStats(const std::vector<GroupStats> &stats, const HitData &hits,
+                            DBReader<unsigned int> &targetHeaderReader, const std::string &path) {
+    FILE *handle = FileUtil::openFileOrDie(path.c_str(), "w", false);
+    fputs("group_id\tabundance_pct\tread_mass\tcoverage_depth\tbreadth_of_coverage\tcoverage_evenness\t"
+          "covered_length\tgroup_length\ttargets_with_hits\ttargets_in_group\n", handle);
+    for (size_t i = 0; i < stats.size(); ++i) {
+        const GroupStats &s = stats[i];
+        std::string name = hits.groupName[s.group];
+        if (name.empty() && hits.groupOwnTarget[s.group] >= 0) {
+            name = identifierForKey(targetHeaderReader, hits.targetKey[hits.groupOwnTarget[s.group]], 0);
+        }
+        const double breadth = (s.groupLength > 0.0) ? s.coveredLength / s.groupLength : 0.0;
+        fprintf(handle, "%s\t%.12g\t%.12g\t%.12g\t%.12g\t%.12g\t%.12g\t%.0f\t%zu\t%zu\n",
+                name.c_str(), s.abundance, s.readMass, s.coverageDepth, breadth, s.coverageEvenness,
+                s.coveredLength, s.groupLength, s.hitTargets, s.dbTargets);
+    }
+    fclose(handle);
+}
+
+// --ref-group 1: which targets make up each group.  One row per target: every target of the target DB that
+// --target-groups puts in a group (hit or not), and every hit target that is in no group (its own group).
+// Groups in the order of the abundance table, then the groups without any hit.
+//   read_mass    = sum of the target's EM posteriors, 0 without a hit
+//   group_status = hit | no_hit (no target of the group was hit; the group is not in the abundance table)
+static void writeGroupMembers(const HitData &hits, const std::vector<GroupStats> &stats,
+                              const std::string &targetDb, const std::string &path) {
+    const size_t G = hits.groupName.size();
+    std::vector<std::vector<std::pair<unsigned int, std::string> > > members(G);   // (key, identifier)
+    EMTargetGroups::forEachLookup(targetDb, [&](unsigned int key, const std::string &name, unsigned int) {
+        if (key < hits.groupOfKey.size() && hits.groupOfKey[key] != EMTargetGroups::NONE) {
+            members[hits.groupOfKey[key]].emplace_back(key, name);
+        }
+    });
+    std::unordered_map<unsigned int, std::string> nameOfKey;              // own groups: the target's identifier
+    for (size_t g = 0; g < G; ++g) {
+        if (hits.groupOwnTarget[g] >= 0) {
+            nameOfKey[hits.targetKey[hits.groupOwnTarget[g]]] = "";
+        }
+    }
+    if (!nameOfKey.empty()) {
+        EMTargetGroups::forEachLookup(targetDb, [&](unsigned int key, const std::string &name, unsigned int) {
+            std::unordered_map<unsigned int, std::string>::iterator it = nameOfKey.find(key);
+            if (it != nameOfKey.end()) {
+                it->second = name;
+            }
+        });
+    }
+    for (size_t g = 0; g < G; ++g) {
+        if (hits.groupOwnTarget[g] >= 0) {
+            const unsigned int key = hits.targetKey[hits.groupOwnTarget[g]];
+            members[g].emplace_back(key, nameOfKey[key]);
+        }
+    }
+    std::vector<unsigned int> order;
+    std::vector<char> listed(G, 0);
+    for (size_t i = 0; i < stats.size(); ++i) {
+        order.push_back(stats[i].group);
+        listed[stats[i].group] = 1;
+    }
+    for (size_t g = 0; g < G; ++g) {
+        if (!listed[g]) {
+            order.push_back(static_cast<unsigned int>(g));
+        }
+    }
+    FILE *handle = FileUtil::openFileOrDie(path.c_str(), "w", false);
+    fputs("group_id\ttarget_key\ttarget_id\ttarget_length\tread_mass\tgroup_status\n", handle);
+    for (size_t i = 0; i < order.size(); ++i) {
+        const unsigned int g = order[i];
+        std::vector<std::pair<unsigned int, std::string> > &m = members[g];
+        std::sort(m.begin(), m.end());
+        const std::string groupName = hits.groupName[g].empty() && !m.empty() ? m[0].second : hits.groupName[g];
+        const char *status = listed[g] ? "hit" : "no_hit";
+        for (size_t j = 0; j < m.size(); ++j) {
+            const unsigned int key = m[j].first;
+            const std::vector<unsigned int>::const_iterator it = std::lower_bound(hits.targetKey.begin(), hits.targetKey.end(), key);
+            const double mass = (it != hits.targetKey.end() && *it == key) ? hits.readMass[static_cast<size_t>(it - hits.targetKey.begin())] : 0.0;
+            const unsigned int len = key < hits.lengthOfKey.size() ? hits.lengthOfKey[key] : 0;
+            fprintf(handle, "%s\t%u\t%s\t%u\t%.12g\t%s\n", groupName.c_str(), key, m[j].second.c_str(), len, mass, status);
+        }
+    }
+    fclose(handle);
+}
+
+// the members file next to the abundance table: abundance.tsv -> abundance.groups.tsv
+static std::string membersPath(const std::string &abundanceFile) {
+    std::string base = abundanceFile;
+    if (base.size() > 4 && base.compare(base.size() - 4, 4, ".tsv") == 0) {
+        base.erase(base.size() - 4);
+    }
+    return base + ".groups.tsv";
+}
+
+// --ref-group 1: target -> group as in 'mmseqs em' (EMTargetGroups::load, same --target-groups), with the
+// group length summed over every target of the group in the target DB (hit or not).  A hit target in no
+// group is a group of its own.
+static void assignTargetGroups(HitData &hits, const std::string &targetDb, const std::string &spec) {
+    DBReader<unsigned int> tdb(targetDb.c_str(), (targetDb + ".index").c_str(), 1, DBReader<unsigned int>::USE_INDEX);
+    tdb.open(DBReader<unsigned int>::NOSORT);
+    unsigned int maxKey = 0;
+    const size_t dbTargets = tdb.getSize();
+    for (size_t i = 0; i < dbTargets; ++i) {
+        maxKey = std::max(maxKey, tdb.getDbKey(i));
+    }
+    EMTargetGroups::Groups groups = EMTargetGroups::load(targetDb, spec, maxKey);
+    const size_t named = groups.names.size();
+    hits.groupName = groups.names;
+    hits.groupOwnTarget.assign(named, -1);
+    hits.groupLength.assign(named, 0.0);
+    hits.groupDbTargets.assign(named, 0);
+    hits.lengthOfKey.assign(static_cast<size_t>(maxKey) + 1, 0);
+    for (size_t i = 0; i < tdb.getSize(); ++i) {
+        const unsigned int key = tdb.getDbKey(i);
+        const size_t len = std::max<size_t>(1, tdb.getSeqLen(i));
+        hits.lengthOfKey[key] = static_cast<unsigned int>(len);
+        const unsigned int g = groups.groupOfKey[key];
+        if (g != EMTargetGroups::NONE) {
+            hits.groupLength[g] += static_cast<double>(len);
+            hits.groupDbTargets[g] += 1;
+        }
+    }
+    tdb.close();
+    const size_t T = hits.targetCount();
+    hits.targetGroup.assign(T, 0);
+    size_t own = 0;
+    for (size_t t = 0; t < T; ++t) {
+        const unsigned int key = hits.targetKey[t];
+        unsigned int g = (key <= maxKey) ? groups.groupOfKey[key] : EMTargetGroups::NONE;
+        if (g == EMTargetGroups::NONE) {
+            g = static_cast<unsigned int>(hits.groupName.size());
+            hits.groupName.push_back("");
+            hits.groupOwnTarget.push_back(static_cast<int>(t));
+            hits.groupLength.push_back(static_cast<double>(std::max(1u, hits.targetLength[t])));
+            hits.groupDbTargets.push_back(1);
+            ++own;
+        }
+        hits.targetGroup[t] = g;
+    }
+    hits.groupOfKey.swap(groups.groupOfKey);
+    Debug(Debug::INFO) << "Groups from " << groups.how << ": " << groups.mapped << " of " << dbTargets
+                       << " targets in " << named << " groups; " << own
+                       << " hit targets in no group, each reported as its own group.\n";
 }
 
 // The surviving reads with their surviving hits, column 3 = renormalised posterior, best first.
@@ -715,17 +772,12 @@ static void writeFilteredDb(ReclassTaxContext &ctx,
             writer.writeEnd(hits.queryKey[q], thread_idx);
         }
     }
-    for (size_t i = 0; i < ctx.deletedQueryKey.size(); ++i) {
-        writer.writeStart(0);
-        writer.writeEnd(ctx.deletedQueryKey[i], 0);
-    }
     for (size_t i = 0; i < ctx.emptyQueryKey.size(); ++i) {
         writer.writeStart(0);
         writer.writeEnd(ctx.emptyQueryKey[i], 0);
     }
     writer.close();
-    Debug(Debug::INFO) << "Filtered alignment DB: " << queryCount << " reads with hits, "
-                       << ctx.deletedQueryKey.size() << " deleted reads and " << ctx.emptyQueryKey.size()
+    Debug(Debug::INFO) << "Alignment DB: " << queryCount << " reads with hits and " << ctx.emptyQueryKey.size()
                        << " reads without a hit written as empty entries.\n";
 }
 
@@ -1002,6 +1054,11 @@ int emabundance(int argc, const char **argv, const Command &command) {
             EXIT(EXIT_FAILURE);
         }
     }
+    const bool withGroups = (par.emRefGroup == 1);
+    if (withGroups && withTaxonomy) {
+        Debug(Debug::ERROR) << "--ref-group 1 (one row per group) and --taxonomy 1 (a taxonomy report) cannot be combined.\n";
+        EXIT(EXIT_FAILURE);
+    }
     NcbiTaxonomy *taxonomy = NULL;
     MappingReader *mapping = NULL;
     if (withTaxonomy) {
@@ -1014,30 +1071,26 @@ int emabundance(int argc, const char **argv, const Command &command) {
     Debug(Debug::INFO) << "Loaded " << ctx.hits.queryCount() << " queries with hits and "
                        << ctx.hits.targetCount() << " unique targets.\n";
     reportInputDiagnostics(ctx);
-
-    const int minReads = std::max(0, par.abundanceMinReads);
-    if (minReads > 0) {
-        Debug(Debug::INFO) << "Removing targets that are the top hit of < " << minReads
-                           << " reads, together with those reads...\n";
+    if (withGroups) {
+        assignTargetGroups(ctx.hits, par.db2, par.emTargetGroups);
     }
-    filterTargets(ctx, minReads, par.threads);
-    const size_t queryCount = ctx.hits.queryCount();
 
-    Debug(Debug::INFO) << "Computing abundance from posterior...\n";
+    const size_t queryCount = ctx.hits.queryCount();
+    Debug(Debug::INFO) << "Computing abundance from read mass...\n";
+    computeReadMass(ctx.hits);
     const TargetHitIndex byTarget = groupHitsByTarget(ctx.hits);
-    computeAbundanceFromPosterior(ctx.hits, byTarget, par.threads);
 
     Debug(Debug::INFO) << "Collecting per-target statistics...\n";
     std::vector<TargetStats> allTargetStats = collectTargetStats(ctx, byTarget, par.threads);
     convertAbundanceToPercent(allTargetStats);
 
-    Debug(Debug::INFO) << "Writing the filtered alignment DB...\n";
+    Debug(Debug::INFO) << "Writing the alignment DB...\n";
     writeFilteredDb(ctx, reader.getDbtype(), par.db4, par.db4Index, par.threads, par.compressed);
 
     Debug(Debug::INFO) << "Writing output...\n";
     if (withTaxonomy) {
         // The percentage basis is every read in the query DB, not just the reads that got a
-        // hit (queryCount). Reads with no hit at all (and the reads deleted by the filter) have
+        // hit (queryCount). Reads with no hit at all have
         // to be counted somewhere for the report to be comparable with Kraken2/Bracken, and
         // they land in the `U` row.
         DBReader<unsigned int> queryReader(par.db1.c_str(), par.db1Index.c_str(), par.threads,
@@ -1046,12 +1099,9 @@ int emabundance(int argc, const char **argv, const Command &command) {
         const size_t totalReads = queryReader.getSize();
         queryReader.close();
         Debug(Debug::INFO) << totalReads << " reads in the query DB, " << queryCount
-                           << " with at least one hit after the filter.\n";
+                           << " with at least one hit.\n";
 
-        std::vector<TargetStats> targetStats = allTargetStats;
-        targetStats.erase(std::remove_if(targetStats.begin(), targetStats.end(), [](const TargetStats &entry) {
-            return entry.dropped;
-        }), targetStats.end());
+        const std::vector<TargetStats> &targetStats = allTargetStats;
 
         const double lcaThreshold = std::max(0.0, std::min(1.0, par.abundanceLcaThreshold));
         if (lcaThreshold != par.abundanceLcaThreshold) {
@@ -1077,7 +1127,16 @@ int emabundance(int argc, const char **argv, const Command &command) {
         DBReader<unsigned int> targetHeaderReader((par.db2 + "_h").c_str(), (par.db2 + "_h.index").c_str(), par.threads,
                                                   DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
         targetHeaderReader.open(DBReader<unsigned int>::NOSORT);
-        writeProteinStats(allTargetStats, targetHeaderReader, par.db5);
+        if (withGroups) {
+            const std::vector<GroupStats> groupStats = collectGroupStats(ctx.hits, allTargetStats);
+            Debug(Debug::INFO) << "Writing " << groupStats.size() << " groups (--ref-group 1) to " << par.db5 << ".\n";
+            writeGroupStats(groupStats, ctx.hits, targetHeaderReader, par.db5);
+            const std::string members = membersPath(par.db5);
+            Debug(Debug::INFO) << "Writing the targets of every group to " << members << ".\n";
+            writeGroupMembers(ctx.hits, groupStats, par.db2, members);
+        } else {
+            writeProteinStats(allTargetStats, targetHeaderReader, par.db5);
+        }
         targetHeaderReader.close();
     }
 

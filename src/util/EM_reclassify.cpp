@@ -152,6 +152,120 @@ void loadHits(DBReader<unsigned int> &reader, Model &m, int threads) {
     }
 }
 
+// --filter-breadth: before grouping and EM, every target is judged on its own hits.  breadth ratio = covered length /
+// expected covered length, the expected one being L (1 - exp(-n a / L)) for n alignments of mean length a on a target of
+// length L, i.e. what n randomly placed alignments would cover.  Hits to targets below minRatio are removed; reads left
+// without a hit leave the model (they are not written).
+void filterBreadth(Model &m, float minRatio, int threads) {
+    const size_t H = m.hitResult.size();
+    if (H == 0) {
+        return;
+    }
+    unsigned int maxKey = 0;
+    for (size_t h = 0; h < H; ++h) {
+        maxKey = std::max(maxKey, m.hitResult[h].dbKey);
+    }
+    const size_t K = static_cast<size_t>(maxKey) + 1;
+    std::vector<size_t> off(K + 1, 0);
+    for (size_t h = 0; h < H; ++h) {
+        off[m.hitResult[h].dbKey + 1]++;
+    }
+    for (size_t k = 0; k < K; ++k) {
+        off[k + 1] += off[k];
+    }
+    std::vector<size_t> hitsOf(H);
+    {
+        std::vector<size_t> fill(off.begin(), off.end() - 1);
+        for (size_t h = 0; h < H; ++h) {
+            hitsOf[fill[m.hitResult[h].dbKey]++] = h;
+        }
+    }
+    std::vector<char> keep(K, 1);
+    size_t targets = 0, dropped = 0;
+#pragma omp parallel num_threads(usableThreads(threads)) reduction(+:targets, dropped)
+    {
+        std::vector<std::pair<unsigned int, unsigned int> > iv;
+#pragma omp for schedule(dynamic, 64)
+        for (size_t k = 0; k < K; ++k) {
+            if (off[k] == off[k + 1]) {
+                continue;
+            }
+            ++targets;
+            const unsigned int L = std::max(1u, m.hitResult[hitsOf[off[k]]].dbLen);
+            iv.clear();
+            double alnSum = 0.0;
+            for (size_t i = off[k]; i < off[k + 1]; ++i) {
+                const Matcher::result_t &r = m.hitResult[hitsOf[i]];
+                int lo = std::min(r.dbStartPos, r.dbEndPos), hi = std::max(r.dbStartPos, r.dbEndPos) + 1;   // 0-based, inclusive end
+                lo = std::max(lo, 0);
+                hi = std::min(hi, static_cast<int>(L));
+                if (hi <= lo) {
+                    continue;
+                }
+                iv.emplace_back(static_cast<unsigned int>(lo), static_cast<unsigned int>(hi));
+                alnSum += hi - lo;
+            }
+            double covered = 0.0;
+            if (!iv.empty()) {
+                std::sort(iv.begin(), iv.end());
+                unsigned int s = iv[0].first, e = iv[0].second;
+                for (size_t i = 1; i < iv.size(); ++i) {
+                    if (iv[i].first > e) {
+                        covered += e - s;
+                        s = iv[i].first;
+                        e = iv[i].second;
+                    } else {
+                        e = std::max(e, iv[i].second);
+                    }
+                }
+                covered += e - s;
+            }
+            const double n = static_cast<double>(iv.size());
+            const double expected = n > 0 ? L * (1.0 - std::exp(-alnSum / L)) : 0.0;    // n * a = alnSum
+            const double ratio = expected > 0.0 ? std::min(1.0, covered / expected) : 0.0;
+            if (ratio < minRatio) {
+                keep[k] = 0;
+                ++dropped;
+            }
+        }
+    }
+    std::vector<size_t>().swap(hitsOf);
+    std::vector<size_t>().swap(off);
+
+    // compact the hits and reads
+    const size_t Q = m.queryKey.size();
+    size_t w = 0, wq = 0;
+    std::vector<size_t> newOffset(1, 0);
+    newOffset.reserve(Q + 1);
+    for (size_t q = 0; q < Q; ++q) {
+        const size_t before = w;
+        for (size_t h = m.queryOffset[q]; h < m.queryOffset[q + 1]; ++h) {
+            if (!keep[m.hitResult[h].dbKey]) {
+                continue;
+            }
+            if (w != h) {
+                m.hitScore[w] = m.hitScore[h];
+                m.hitResult[w] = std::move(m.hitResult[h]);
+            }
+            ++w;
+        }
+        if (w > before) {
+            m.queryKey[wq++] = m.queryKey[q];
+            newOffset.push_back(w);
+        }
+    }
+    m.queryKey.resize(wq);
+    m.queryOffset.swap(newOffset);
+    m.hitScore.resize(w);
+    m.hitResult.resize(w);
+    m.hitGroup.resize(w);
+    m.hitPhi.resize(w);
+    m.hitPhiQG.resize(w);
+    Debug(Debug::INFO) << "Breadth filter (--filter-breadth " << minRatio << "): removed " << dropped << " of " << targets
+                       << " targets with hits, " << (H - w) << " of " << H << " hits; " << (Q - wq) << " of " << Q
+                       << " reads lost all hits.\n";
+}
+
 // hit -> group.  Genomes (genomeOfKey, --ref-group 1) come first with their summed length over the whole target DB;
 // every other hit target is a group of its own, numbered after them, with its own length.  Targets without a hit
 // get no group, so a large target DB costs nothing without --ref-group.
@@ -564,6 +678,9 @@ int emreclassify(int argc, const char **argv, const Command &command) {
                                   DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
     reader.open(DBReader<unsigned int>::LINEAR_ACCCESS);
     loadHits(reader, m, par.threads);
+    if (par.emFilterBreadth > 0.0f) {
+        filterBreadth(m, par.emFilterBreadth, par.threads);
+    }
     assignGroups(m, genomeOfKey, genomeLength, par.threads);
     std::vector<unsigned int>().swap(genomeOfKey);
     Debug(Debug::INFO) << "Loaded " << m.queryKey.size() << " reads with " << m.queryOffset.back() << " hits.\n";
