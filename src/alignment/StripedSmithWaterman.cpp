@@ -1069,6 +1069,11 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 	block_cigar_aa_trace_xdrop(block->block_trace, res.query_idx, res.reference_idx, cigar);
 	cigar_len = block_len_cigar(cigar);
+	// the CIGAR is empty if the trace is invalid
+	if (cigar_len == 0) {
+		r.score1 = UINT32_MAX;
+		goto cleanup;
+	}
 
 	// Note: 'M' signals either query match or mismatch
 	aaIds = 0;

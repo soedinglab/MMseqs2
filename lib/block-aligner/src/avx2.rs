@@ -11,9 +11,9 @@ pub type TraceType = i32;
 pub const L: usize = 16;
 pub const L_BYTES: usize = L * 2;
 pub const HALFSIMD_MUL: usize = 1;
-// using min = 0 is faster, but restricts range of scores (and restricts the max block size)
-pub const ZERO: i16 = 1 << 14;
-pub const MIN: i16 = 0;
+// min is the lowest score, so that it cannot exceed the score of a computed cell
+pub const ZERO: i16 = 0;
+pub const MIN: i16 = i16::MIN;
 
 // Non-temporal store to avoid cluttering cache with traces
 // Actually, non-temporal stores are slower in benchmarks!
@@ -318,15 +318,19 @@ pub unsafe fn simd_prefix_scan_i16(R_max: Simd, gap_cost: Simd, gap_cost_lane: P
     // Also, make sure to use as little registers as possible to avoid
     // memory loads (latencies really matter since this is critical path).
     // Keep the CPU busy with instructions!
-    // Note: relies on min score = 0 for speed!
+    // the byte shifts fill the low lanes with zeros: add MIN instead of the gap cost to them
+    let min = _mm256_set1_epi16(MIN);
+    let gap1 = _mm256_or_si256(simd_sllz_i16!(gap_cost, 1), _mm256_srli_si256(min, 14));
+    let gap2 = _mm256_or_si256(simd_sllz_i16!(_mm256_slli_epi16(gap_cost, 1), 2), _mm256_srli_si256(min, 12));
+    let gap4 = _mm256_or_si256(simd_sllz_i16!(_mm256_slli_epi16(gap_cost, 2), 4), _mm256_srli_si256(min, 8));
     let mut shift1 = simd_sllz_i16!(R_max, 1);
-    shift1 = _mm256_adds_epi16(shift1, gap_cost);
+    shift1 = _mm256_adds_epi16(shift1, gap1);
     shift1 = _mm256_max_epi16(R_max, shift1);
     let mut shift2 = simd_sllz_i16!(shift1, 2);
-    shift2 = _mm256_adds_epi16(shift2, _mm256_slli_epi16(gap_cost, 1));
+    shift2 = _mm256_adds_epi16(shift2, gap2);
     shift2 = _mm256_max_epi16(shift1, shift2);
     let mut shift4 = simd_sllz_i16!(shift2, 4);
-    shift4 = _mm256_adds_epi16(shift4, _mm256_slli_epi16(gap_cost, 2));
+    shift4 = _mm256_adds_epi16(shift4, gap4);
     shift4 = _mm256_max_epi16(shift2, shift4);
 
     // Correct the upper lane using the last element of the lower lane
