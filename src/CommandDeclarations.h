@@ -19,6 +19,7 @@ extern int combinepvalperset(int argc, const char **argv, const Command &command
 extern int compress(int argc, const char **argv, const Command &command);
 extern int concatdbs(int argc, const char **argv, const Command& command);
 extern int convert2fasta(int argc, const char **argv, const Command& command);
+extern int convert2parquet(int argc, const char **argv, const Command& command);
 extern int convertalignments(int argc, const char **argv, const Command& command);
 extern int convertblastdb(int argc, const char **argv, const Command& command);
 extern int convertca3m(int argc, const char **argv, const Command& command);
@@ -93,6 +94,8 @@ extern int offsetalignment(int argc, const char **argv, const Command& command);
 extern int orftocontig(int argc, const char **argv, const Command& command);
 extern int touchdb(int argc, const char **argv, const Command& command);
 extern int pickconsensusrep(int argc, const char **argv, const Command& command);
+extern int pickconsensusrepfast(int argc, const char **argv, const Command& command);
+extern int pickrepprofile(int argc, const char **argv, const Command& command);
 extern int prefilter(int argc, const char **argv, const Command& command);
 extern int prefixid(int argc, const char **argv, const Command& command);
 extern int profile2cs(int argc, const char **argv, const Command& command);

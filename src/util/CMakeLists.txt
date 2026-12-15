@@ -7,6 +7,7 @@ set(util_source_files
         util/clusthash.cpp
         util/compress.cpp
         util/convert2fasta.cpp
+        util/convert2parquet.cpp
         util/convertalignments.cpp
         util/convertblastdb.cpp
         util/convertca3m.cpp
@@ -57,6 +58,7 @@ set(util_source_files
         util/result2rbh.cpp
         util/result2profile.cpp
         util/result2repseq.cpp
+        util/pickrepprofile.cpp
         util/result2stats.cpp
         util/reverseseq.cpp
         util/cpmvrmlndb.cpp
