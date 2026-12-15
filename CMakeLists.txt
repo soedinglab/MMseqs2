@@ -22,6 +22,7 @@ set(USE_SYSTEM_ZSTD 0 CACHE BOOL "Use zstd provided by system instead of bundled
 set(IGNORE_RUST_VERSION 0 CACHE BOOL "Ignore Rust version check")
 set(ENABLE_HIP 0 CACHE BOOL "Enable HIP")
 set(ENABLE_CUDA 0 CACHE BOOL "Enable CUDA")
+set(ENABLE_METAL 0 CACHE BOOL "Enable Metal (macOS, Apple GPUs) for the ungapped prefilter")
 set(AVX512_DISPATCH "AUTO" CACHE STRING "Runtime-dispatched AVX512 kernels: AUTO, ON, OFF")
 set_property(CACHE AVX512_DISPATCH PROPERTY STRINGS "AUTO" "ON" "OFF")
 set(FORCE_STATIC_DEPS 0 CACHE BOOL "Force static linking of deps")
@@ -30,6 +31,9 @@ set(MMSEQS_INT64_IDS 0 CACHE BOOL "Use 64-bit internal sequence/database IDs")
 
 if(ENABLE_HIP)
     set(ENABLE_CUDA 1)
+endif()
+if(ENABLE_METAL AND ENABLE_CUDA)
+    message(FATAL_ERROR "ENABLE_METAL cannot be combined with ENABLE_CUDA or ENABLE_HIP")
 endif()
 
 if(FORCE_STATIC_DEPS)
@@ -315,6 +319,10 @@ corrosion_import_crate(
     FEATURES "${RUST_FEATURE}"
     CRATE_TYPES staticlib
 )
+if(APPLE)
+    # corrosion adds the Command Line Tools SDK to the link path, which can mismatch the selected SDK
+    set_property(TARGET block_aligner_c-static PROPERTY INTERFACE_LINK_DIRECTORIES "")
+endif()
 include_directories(lib/block-aligner/c)
 if(EMSCRIPTEN)
     corrosion_add_target_local_rustflags(block_aligner_c "-Clink-args=--no-entry -sRELOCATABLE=1")
@@ -362,8 +370,20 @@ add_subdirectory(lib/tantan)
 # carquet
 # brotli is off by default: linking the system libbrotlienc/libbrotlidec fails 
 set(CARQUET_ENABLE_BROTLI OFF CACHE BOOL "Build the BROTLI codec of carquet (needs libbrotli)")
+if (USE_SYSTEM_ZSTD)
+    add_library(mmseqs_system_zstd STATIC IMPORTED)
+    set_target_properties(mmseqs_system_zstd PROPERTIES IMPORTED_LOCATION "${ZSTD_LIBRARIES}"
+                          INTERFACE_INCLUDE_DIRECTORIES "${ZSTD_INCLUDE_DIRS}")
+    set(CARQUET_ZSTD_TARGET mmseqs_system_zstd CACHE STRING "zstd for carquet (the zstd of MMseqs2)" FORCE)
+else ()
+    set(CARQUET_ZSTD_TARGET libzstd_static CACHE STRING "zstd for carquet (the zstd of MMseqs2)" FORCE)
+endif ()
 include_directories(lib/carquet)
 add_subdirectory(lib/carquet)
+# Turns of carquet's -flto=auto compile option, otherwise some compile settings are set with FORCE
+if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    target_compile_options(carquet PRIVATE -fno-lto)
+endif ()
 
 # simde
 include_directories(lib/simde)
@@ -378,7 +398,7 @@ if (NOT DISABLE_IPS4O)
 endif ()
 
 # libmarv
-if (ENABLE_CUDA)
+if (ENABLE_CUDA OR ENABLE_METAL)
     set(LIBRARY_ONLY 1 CACHE INTERNAL "" FORCE)
     include_directories(lib/libmarv/src)
     add_subdirectory(lib/libmarv/src EXCLUDE_FROM_ALL)
