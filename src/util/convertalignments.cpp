@@ -1056,20 +1056,9 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     };
 
     if (isParquet) {
-        // file layout, sort modes and writer options of convert2parquet; columns (init(outcodes)) and
-        // file names (<output dir>/<output name>_<n>.parquet) stay those of convertalis
-        const std::string dir = FileUtil::dirName(par.db4);
-        const std::string base = FileUtil::baseName(par.db4);
-        const size_t lastdot = base.find_last_of(".");
-        const std::string noExtension = (lastdot == std::string::npos) ? base : base.substr(0, lastdot);
         ParquetDBWriter::ConvertHooks hooks;
         hooks.partNames = [&](size_t files) {
-            ParquetDBWriter::removeNumberedParquet(dir, noExtension);
-            std::vector<std::string> names;
-            for (size_t f = 0; f < files; f++) {
-                names.push_back(dir + "/" + noExtension + "_" + std::to_string(f) + ".parquet");
-            }
-            return names;
+            return ParquetDBWriter::directoryPartNames(par.db4, files);
         };
         hooks.openPart = [&](ParquetDBWriter& writer, const std::string& file) {
             writer.init(file.c_str(), outcodes);
@@ -1077,11 +1066,9 @@ int convertalignments(int argc, const char **argv, const Command &command) {
         hooks.writeEntry = [&](ParquetDBWriter& writer, DBKeyType key, char* data, size_t, unsigned int thread_idx) {
             processEntry(key, data, thread_idx, &writer);
         };
-        // one file per thread at least, as before
         hooks.minFiles = localThreads;
-        ParquetDBWriter::writeDbAsParquet(alnDbr, par.db4, par.parquetSortMode, localThreads,
-                                          ParquetDBWriter::writerOptionsFromParameters(par), NULL,
-                                          std::vector<ParquetDBWriter::ColumnSpec>(), hooks);
+        ParquetDBWriter::writeDbAsParquet(alnDbr, ParquetDBWriter::SORT_MODE_AUTO, localThreads,
+                                          ParquetDBWriter::writerOptionsFromParameters(par), hooks);
     } else {
 #pragma omp parallel num_threads(localThreads)
         {

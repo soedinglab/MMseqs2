@@ -377,18 +377,20 @@ std::vector<Command> baseCommands = {
                 "mmseqs convertalis queryDB targetDB result.sam --format-mode 1\n\n"
                 "# Create a TSV containing which query file a result comes from\n"
                 "mmseqs createdb euk_queries.fasta bac_queries.fasta queryDB\n"
-                "mmseqs convertalis queryDB targetDB result.tsv --format-output qset,query,target\n",
+                "mmseqs convertalis queryDB targetDB result.tsv --format-output qset,query,target\n\n"
+                "# Create parquet output (a directory of parquet files)\n"
+                "mmseqs convertalis queryDB targetDB resultDir --format-mode 5 --format-output query,target,evalue,bits\n",
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",
-                "<i:queryDb> <i:targetDb> <i:alignmentDB> <o:alignmentFile>",
+                "<i:queryDb> <i:targetDb> <i:alignmentDB> <o:alignmentFile|parquetDir>",
                 CITATION_MMSEQS2, {{"queryDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },
                                           {"targetDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },
                                           {"alignmentDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::alignmentDb },
                                           {"alignmentFile", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::flatfile}}},
         {"createtsv",            createtsv,            &par.createtsv,            COMMAND_FORMAT_CONVERSION,
-                "Convert result DB to tab-separated flat file",
-                NULL,
+                "Convert result DB to tab-separated flat file or parquet files",
+                "mmseqs createtsv queryDB targetDB resultDB resultDir --output-format 1\n",
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",
-                "<i:queryDB> [<i:targetDB>] <i:resultDB> <o:tsvFile>",
+                "<i:queryDB> [<i:targetDB>] <i:resultDB> <o:tsvFile|parquetDir>",
                 CITATION_MMSEQS2,{{"",DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, NULL}}},
         {"convert2fasta",        convert2fasta,        &par.convert2fasta,        COMMAND_FORMAT_CONVERSION,
                 "Convert sequence DB to FASTA format",
@@ -397,17 +399,6 @@ std::vector<Command> baseCommands = {
                 "<i:sequenceDB> <o:fastaFile>",
                 CITATION_MMSEQS2, {{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::allDb },
                                                            {"fastaFile", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::flatfile }}},
-        {"convert2parquet",      convert2parquet,      &par.convert2parquet,      COMMAND_FORMAT_CONVERSION,
-                "Convert a DB to Parquet file",
-                "# A <DB>.lookup is written as _<name>.lookup.pq (one file) or <dir>/_lookup.pq (directory).\n"
-                "# generic DBs need a schema of their tab separated columns, e.g. convertalis --db-output 1\n"
-                "mmseqs convert2parquet alnTsvDB alnTsv.parquet --parquet-schema '{query:string, target:string, evalue:double, alnlen:int32}'\n"
-                "# other DBs: write only some columns of the layout\n"
-                "mmseqs convert2parquet alnDB aln.parquet --parquet-schema '{query:int64, target:int64, evalue:double}'\n",
-                "Eulium <pboppert@snu.ac.kr>",
-                "<i:DB> <o:parquetFile>",
-                CITATION_MMSEQS2, {{"DB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, NULL },
-                                          {"parquetFile", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::flatfile }}},
         {"result2flat",         result2flat,          &par.result2flat,          COMMAND_FORMAT_CONVERSION | COMMAND_EXPERT,
                 "Create flat file by adding FASTA headers to DB entries",
                 NULL,
