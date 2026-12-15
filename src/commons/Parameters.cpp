@@ -109,7 +109,7 @@ Parameters::Parameters():
         PARAM_GPU_SERVER(PARAM_GPU_SERVER_ID, "--gpu-server", "Use GPU server", "Use GPU server", typeid(int), (void *) &gpuServer, "^[0-1]{1}$", MMseqsParameter::COMMAND_COMMON),
         PARAM_GPU_SERVER_WAIT_TIMEOUT(PARAM_GPU_SERVER_WAIT_TIMEOUT_ID, "--gpu-server-wait-timeout", "Wait for GPU server", "Wait for GPU server for 0: don't wait -1: no wait limit: >0 this many seconds", typeid(int), (void *) &gpuServerWaitTimeout, "^-?[0-9]+", MMseqsParameter::COMMAND_COMMON),
         // convertalignments
-        PARAM_FORMAT_MODE(PARAM_FORMAT_MODE_ID, "--format-mode", "Alignment format", "Output format:\n0: BLAST-TAB\n1: SAM\n2: BLAST-TAB + query/db length\n3: Pretty HTML\n4: BLAST-TAB + column headers\n5: Parquet\nBLAST-TAB (0), BLAST-TAB + column headers (4) and Parquet (5) support custom output formats (--format-output)", typeid(int), (void *) &formatAlignmentMode, "^[0-5]{1}$"),
+        PARAM_FORMAT_MODE(PARAM_FORMAT_MODE_ID, "--format-mode", "Alignment format", "Output format:\n0: BLAST-TAB\n1: SAM\n2: BLAST-TAB + query/db length\n3: Pretty HTML\n4: BLAST-TAB + column headers\n6: Parquet\nBLAST-TAB (0), BLAST-TAB + column headers (4) and Parquet (6) support custom output formats (--format-output)", typeid(int), (void *) &formatAlignmentMode, "^([0-4]|6){1}$"),
         PARAM_FORMAT_OUTPUT(PARAM_FORMAT_OUTPUT_ID, "--format-output", "Format alignment output", "Choose comma separated list of output columns from: query,target,evalue,gapopen,pident,fident,nident,qstart,qend,qlen\ntstart,tend,tlen,alnlen,raw,bits,cigar,qseq,tseq,qheader,theader,qaln,taln,qframe,tframe,mismatch,qcov,tcov\nqset,qsetid,tset,tsetid,taxid,taxname,taxlineage,qorfstart,qorfend,torfstart,torfend,ppos", typeid(std::string), (void *) &outfmt, ""),
         PARAM_DB_OUTPUT(PARAM_DB_OUTPUT_ID, "--db-output", "Database output", "Return a result DB instead of a text file", typeid(bool), (void *) &dbOut, "", MMseqsParameter::COMMAND_EXPERT),
         // --include-only-extendablediagonal
@@ -143,6 +143,7 @@ Parameters::Parameters():
         PARAM_PCA(PARAM_PCA_ID, "--pca", "Pseudo count a", "Pseudo count admixture strength", typeid(MultiParam<PseudoCounts>), (void *) &pca, "^[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_PROFILE | MMseqsParameter::COMMAND_EXPERT),
         PARAM_PCB(PARAM_PCB_ID, "--pcb", "Pseudo count b", "Pseudo counts: Neff at half of maximum admixture (range 0.0-inf)", typeid(MultiParam<PseudoCounts>), (void *) &pcb, "^[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_PROFILE | MMseqsParameter::COMMAND_EXPERT),
         PARAM_PROFILE_OUTPUT_MODE(PARAM_PROFILE_OUTPUT_MODE_ID, "--profile-output-mode", "Profile output mode", "Profile output mode: 0: binary log-odds 1: human-readable frequencies", typeid(int), (void *) &profileOutputMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_PROFILE | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_PROFILE_AUX_CHANNEL(PARAM_PROFILE_AUX_CHANNEL_ID, "--profile-aux-channel", "Profile aux channel", "Build the profile from the aux channel of sequences that have one (e.g. the 12-state alphabet of a packed DB), computed with --sub-mat [0,1]", typeid(int), (void *) &profileAuxChannel, "^[0-1]{1}$", MMseqsParameter::COMMAND_HIDDEN),
         // pickrepprofile / pickconsensusrepfast
         PARAM_SWITCH_CONSENSUS_REP(PARAM_SWITCH_CONSENSUS_REP_ID, "--switch-consensus-rep", "Switch to consensus representatives", "After clustering, reuse the alignments to pick the most profile-consistent observed member as the new representative (linclust-version 2 / cluster-version 2 only)", typeid(bool), (void *) &switchConsensusRep, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         // sequence2profile
@@ -222,7 +223,7 @@ Parameters::Parameters():
         PARAM_WRITE_LOOKUP(PARAM_WRITE_LOOKUP_ID, "--write-lookup", "Write lookup file", "write .lookup file containing mapping from internal id, fasta id and file number", typeid(int), (void *) &writeLookup, "^[0-1]{1}", MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_HEADER_FILE(PARAM_USE_HEADER_FILE_ID, "--use-header-file", "Use header DB", "use the sequence header DB instead of the body to map the entry keys", typeid(bool), (void *) &useHeaderFile, ""),
         // parquet output (createtsv, convertalis)
-        PARAM_PARQUET_COMPRESSION(PARAM_PARQUET_COMPRESSION_ID, "--parquet-compression", "Parquet compression", "Compression codec:\n0: uncompressed\n1: zstd\n2: snappy\n3: gzip\n4: lz4", typeid(int), (void *) &parquetCompression, "^[0-4]{1}$"),
+        PARAM_PARQUET_COMPRESSION(PARAM_PARQUET_COMPRESSION_ID, "--parquet-compression", "Parquet compression", "Compression codec:\n0: uncompressed\n1: zstd\n2: snappy\n3: gzip", typeid(int), (void *) &parquetCompression, "^[0-3]{1}$"),
         PARAM_PARQUET_COMPRESSION_LEVEL(PARAM_PARQUET_COMPRESSION_LEVEL_ID, "--parquet-compression-level", "Parquet compression level", "Compression level of the codec (zstd: 1-22, gzip: 1-9)", typeid(int), (void *) &parquetCompressionLevel, "^[0-9]{1,2}$"),
         PARAM_PARQUET_ROW_GROUP_SIZE(PARAM_PARQUET_ROW_GROUP_SIZE_ID, "--parquet-row-group-size", "Parquet row group size", "Uncompressed row group size, e.g. 64M, 128M, 1G", typeid(ByteParser), (void *) &parquetRowGroupSize, "^[1-9]{1}[0-9]*(B|K|M|G|T)?$"),
         // setextendeddbtype
@@ -647,6 +648,7 @@ Parameters::Parameters():
     result2profile.push_back(&PARAM_COMPRESSED);
     result2profile.push_back(&PARAM_V);
     result2profile.push_back(&PARAM_PROFILE_OUTPUT_MODE);
+    result2profile.push_back(&PARAM_PROFILE_AUX_CHANNEL);
 
     // createtsv
     createtsv.push_back(&PARAM_FIRST_SEQ_REP_SEQ);
@@ -2675,6 +2677,7 @@ void Parameters::setDefaults() {
     pca = MultiParam<PseudoCounts>(PseudoCounts(1.1, 1.4));
     pcb = MultiParam<PseudoCounts>(PseudoCounts(4.1, 5.8));
     profileOutputMode = 0;
+    profileAuxChannel = 0;
 
     // pickrepprofile / pickconsensusrepfast
     switchConsensusRep = false;

@@ -51,6 +51,7 @@ public:
         size_t rowGroupSize = 128 * 1024 * 1024;
     };
     static WriterOptions writerOptionsFromParameters(const Parameters& par);
+    static void validateParameters(const Parameters& par);
     void setWriterOptions(const WriterOptions& options);
 
     struct ConvertHooks {
@@ -67,7 +68,7 @@ public:
 
     void init(const char* resultFile, const std::vector<int>& outcodes);
     void init(const char* resultFile, const std::vector<ColumnSpec>& specs);
-    void setDbtype(const int dbtype) { this->dbtype = dbtype; }
+    void setDbtype(const int dbtype) { this->dbtype = dbtype & ~(1 << 31); }
     ~ParquetDBWriter();
     void checkStatus(const std::string& message);
     void writeCell(const char* s, const size_t n, const int record_num);

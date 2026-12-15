@@ -25,6 +25,7 @@
 
 
 #include <carquet/include/carquet/carquet.h>
+const size_t ParquetDBWriter::DEFAULT_FLUSH_BYTES;
 
 
 void ParquetDBWriter::checkStatus(const std::string& message){
@@ -254,7 +255,7 @@ ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
         case Parameters::OUTFMT_TSETID:    return ColumnSpec{"tsetid",    COL_INT64};
         case Parameters::OUTFMT_TAXID:     return ColumnSpec{"taxid",     COL_INT32};
         case Parameters::OUTFMT_TAXNAME:   return ColumnSpec{"taxname",   COL_STRING};
-        case Parameters::OUTFMT_TAXLIN:    return ColumnSpec{"taxlin",    COL_STRING};
+        case Parameters::OUTFMT_TAXLIN:    return ColumnSpec{"taxlineage", COL_STRING};
         case Parameters::OUTFMT_EMPTY:     return ColumnSpec{"empty",     COL_STRING};
         case Parameters::OUTFMT_QORFSTART: return ColumnSpec{"qorfstart", COL_INT32};
         case Parameters::OUTFMT_QORFEND:   return ColumnSpec{"qorfend",   COL_INT32};
@@ -406,14 +407,38 @@ void ParquetDBWriter::close(){
 }
 
 ParquetDBWriter::WriterOptions ParquetDBWriter::writerOptionsFromParameters(const Parameters& par){
-    // 5 (brotli) is only offered when carquet is built with -DCARQUET_ENABLE_BROTLI=ON
-    static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY,
-                                 CARQUET_COMPRESSION_GZIP, CARQUET_COMPRESSION_LZ4_RAW, CARQUET_COMPRESSION_BROTLI};
+    static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY, CARQUET_COMPRESSION_GZIP};
     WriterOptions options;
     options.compression = codecs[par.parquetCompression];
     options.compressionLevel = par.parquetCompressionLevel;
     options.rowGroupSize = par.parquetRowGroupSize;
     return options;
+}
+
+void ParquetDBWriter::validateParameters(const Parameters& par){
+    const int level = par.parquetCompressionLevel;
+    switch (par.parquetCompression) {
+        case 1:
+            if (level < 1 || level > 22) {
+                Debug(Debug::ERROR) << "--parquet-compression-level " << level << " is not valid for zstd (1-22)\n";
+                EXIT(EXIT_FAILURE);
+            }
+            break;
+        case 3:
+            if (level < 1 || level > 9) {
+                Debug(Debug::ERROR) << "--parquet-compression-level " << level << " is not valid for gzip (1-9)\n";
+                EXIT(EXIT_FAILURE);
+            }
+            break;
+        default:
+            // uncompressed and snappy have no level, workflows pass the default level along
+            if (level != WriterOptions().compressionLevel) {
+                Debug(Debug::ERROR) << "--parquet-compression-level is not supported by "
+                                    << (par.parquetCompression == 0 ? "uncompressed" : "snappy") << " output\n";
+                EXIT(EXIT_FAILURE);
+            }
+            break;
+    }
 }
 
 void ParquetDBWriter::setWriterOptions(const WriterOptions& options){
@@ -745,11 +770,14 @@ std::vector<std::string> ParquetDBWriter::directoryPartNames(const std::string& 
         if (FileUtil::fileExists(dir.c_str())) {
             FileUtil::remove(dir.c_str());
         }
-        FileUtil::makeDir(dir.c_str());
+        if (FileUtil::makeDir(dir.c_str()) == false) {
+            Debug(Debug::ERROR) << "Cannot create output folder " << dir << "\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
     std::vector<std::string> names;
     for (size_t f = 0; f < files; f++) {
-        char buf[32];
+        char buf[48];   // "/part-" + up to 20 digits of size_t + ".parquet" + NUL
         snprintf(buf, sizeof(buf), "/part-%05zu.parquet", f);
         names.push_back(dir + buf);
     }

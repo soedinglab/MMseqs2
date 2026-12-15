@@ -542,6 +542,9 @@ public:
         unsigned int auxAlphabetSize;        // number of states in aux alphabet (e.g. 12)
     };
     static std::vector<SeqAuxInfo> auxRegistry;
+    static std::string auxProfileSuffix;
+    // hits of the ungapped prefilter on a packed DB that get the aux channel added
+    static const size_t AUX_RESCORE_TOP_N = 100000;
     static void registerAuxSplit(unsigned int extFlag,
                                  const unsigned char *primary,
                                  const unsigned char *aux,
@@ -549,10 +552,15 @@ public:
                                  unsigned int matDataLen,
                                  unsigned int auxAlphabetSize);
     static const SeqAuxInfo* getAuxInfo(int seqType);
+    // substitution matrix of the aux channel, from the matrix data passed to registerAuxSplit
+    static BaseMatrix *getAuxSubMat(const SeqAuxInfo &info, float bitFactor, float scoreBias);
 
     // Per-instance remap pointers (NULL if no remap active)
     const unsigned char *activePrimaryRemap;
     const unsigned char *activeAuxRemap;
+    // activePrimaryRemap followed by the matrix's reduceIndex(), for decoding DB bytes in mapSequence(const char *)
+    const unsigned char *rawPrimaryRemap;
+    unsigned char reducedPrimaryRemap[256];
 
 private:
     void mapSequence(const char *seq, unsigned int dataLen);

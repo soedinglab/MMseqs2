@@ -34,7 +34,7 @@ std::string GPUSharedMemory::getShmHash(const std::string& db) {
 }
 
 // Allocate and initialize shared memory
-GPUSharedMemory* GPUSharedMemory::alloc(const std::string& name, unsigned int maxSeqLen, unsigned int maxResListLen) {
+GPUSharedMemory* GPUSharedMemory::alloc(const std::string& name, unsigned int maxSeqLen, unsigned int maxResListLen, bool packedDb) {
     size_t shm_size = calculateSize(maxSeqLen, maxResListLen);
     int fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
     if (fd == -1) {
@@ -54,11 +54,13 @@ GPUSharedMemory* GPUSharedMemory::alloc(const std::string& name, unsigned int ma
     }
 
     GPUSharedMemory* layout = new (ptr) GPUSharedMemory;
+    layout->packedDb = packedDb;
     layout->maxSeqLen = maxSeqLen;
     layout->maxResListLen = maxResListLen;
     layout->queryOffset = sizeof(GPUSharedMemory);
     layout->resultsOffset = layout->queryOffset + sizeof(char) * maxSeqLen;
     layout->profileOffset = layout->resultsOffset + sizeof(Marv::Result) * maxResListLen;
+    layout->profileAuxOffset = layout->profileOffset + sizeof(int8_t) * 21 * maxSeqLen;
     return layout;
 }
 

@@ -42,6 +42,36 @@ const Command* getCommandByName(const char *s) {
     return NULL;
 }
 
+// Returns the visible command most similar to s, or NULL if none shares any characters with it.
+// localLevenshteinDistance returns a local alignment score: higher means more similar.
+// On a tie, the first command scanned wins.
+static const Command* findClosestCommand(const char *s) {
+    const Command *best = NULL;
+    int bestScore = 0;
+    size_t start = 0;
+    if (hide_base_commands) {
+        start = commands.size() - 1;
+    }
+    for (size_t i = commands.size() - 1; i >= start; i--) {
+        for (size_t j = 0; j < commands[i]->size(); j++) {
+            const Command &p = (*commands[i])[j];
+            if (p.mode & COMMAND_HIDDEN) {
+                continue;
+            }
+
+            int score = DistanceCalculator::localLevenshteinDistance(s, p.cmd);
+            if (score > bestScore) {
+                bestScore = score;
+                best = &p;
+            }
+        }
+        if (i == 0) {
+            break;
+        }
+    }
+    return best;
+}
+
 int runCommand(const Command *p, int argc, const char **argv) {
     Timer timer;
     int status = p->commandFunction(argc, argv, *p);
@@ -196,48 +226,25 @@ int main(int argc, const char **argv) {
     FileUtil::fixRlimitNoFile();
 
     setenv("MMSEQS", argv[0], true);
-    const Command *c = NULL;
-    if (strncmp(argv[1], "shellcompletion", strlen("shellcompletion")) == 0) {
+
+    // Called by util/bash-completion.sh on <Tab>: prints module names, or the parameters of the module.
+    if (strcmp(argv[1], "shellcompletion") == 0) {
         return shellcompletion(argc - 2, argv + 2);
-    } else if ((c = getCommandByName(argv[1])) != NULL) {
-        EXIT(runCommand(c, argc - 2, argv + 2));
-    } else {
+    }
+
+    // Unknown module: print the help, suggest the closest command and exit with an error.
+    const Command *c = getCommandByName(argv[1]);
+    if (c == NULL) {
         printUsage(true);
         Debug(Debug::INFO) << "\nInvalid Command: " << argv[1] << "\n";
 
-        // Suggest some command that the user might have meant
-        size_t indexI = SIZE_MAX;
-        size_t indexJ = SIZE_MAX;
-        int maxDistance = 0;
-        size_t start = 0;
-        if (hide_base_commands) {
-            start = commands.size() - 1;
-        }
-        for (size_t i = commands.size() - 1; i >= start; i--) {
-            for (size_t j = 0; j < commands[i]->size(); j++) {
-                const Command &p = (*commands[i])[j];
-                if (p.mode & COMMAND_HIDDEN) {
-                    continue;
-                }
-
-                int distance = DistanceCalculator::localLevenshteinDistance(argv[1], p.cmd);
-                if (distance > maxDistance) {
-                    maxDistance = distance;
-                    indexI = i;
-                    indexJ = j;
-                }
-            }
-            if (i == 0) {
-                break;
-            }
-        }
-
-        if (indexI != SIZE_MAX && indexJ != SIZE_MAX) {
-            Debug(Debug::WARNING) << "Did you mean \"" << argv[0] << " " << (*commands[indexI])[indexJ].cmd << "\"?\n";
+        const Command *suggestion = findClosestCommand(argv[1]);
+        if (suggestion != NULL) {
+            Debug(Debug::WARNING) << "Did you mean \"" << argv[0] << " " << suggestion->cmd << "\"?\n";
         }
 
         return EXIT_FAILURE;
     }
 
-    return EXIT_SUCCESS;
+    EXIT(runCommand(c, argc - 2, argv + 2));
 }

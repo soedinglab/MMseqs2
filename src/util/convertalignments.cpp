@@ -145,6 +145,12 @@ std::map<DBKeyType, std::string> readSetToSource(const std::string& file) {
     return mapping;
 }
 
+static void missingBacktraceError(const Parameters &par) {
+    Debug(Debug::ERROR) << "Backtrace cigar is missing in the alignment result. Please recompute the alignment with the -a flag.\n"
+                           "Command: mmseqs align " << par.db1 << " " << par.db2 << " " << par.db3 << " " << "alnNew -a\n";
+    EXIT(EXIT_FAILURE);
+}
+
 int convertalignments(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
@@ -156,6 +162,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     if (format == Parameters::FORMAT_ALIGNMENT_BLAST_TAB_AS_PARQUET){
         isParquet = true;
         format = Parameters::FORMAT_ALIGNMENT_BLAST_TAB;
+        ParquetDBWriter::validateParameters(par);
     }
 
     if (format == Parameters::FORMAT_ALIGNMENT_BLAST_TAB_WITH_HEADERS) {
@@ -172,8 +179,21 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     bool needSource = false;
     bool needTaxonomy = false;
     bool needTaxonomyMapping = false;
-    const std::vector<int> outcodes = Parameters::getOutputFormat(format, par.outfmt, needSequenceDB, needBacktrace, needFullHeaders,
-                                                                  needLookup, needSource, needTaxonomyMapping, needTaxonomy);
+    std::vector<int> outcodes = Parameters::getOutputFormat(format, par.outfmt, needSequenceDB, needBacktrace, needFullHeaders,
+                                                            needLookup, needSource, needTaxonomyMapping, needTaxonomy);
+    if (isParquet) {
+        const std::vector<std::string> outfmt = Util::split(par.outfmt, ",");
+        std::vector<int> uniqueOutcodes;
+        std::set<int> seen;
+        for (size_t i = 0; i < outcodes.size(); i++) {
+            if (seen.insert(outcodes[i]).second) {
+                uniqueOutcodes.push_back(outcodes[i]);
+            } else if (i < outfmt.size()) {
+                Debug(Debug::WARNING) << "Column " << outfmt[i] << " is given more than once, it is written once\n";
+            }
+        }
+        outcodes.swap(uniqueOutcodes);
+    }
 
     NcbiTaxonomy* t = NULL;
     if(needTaxonomy){
@@ -264,6 +284,18 @@ int convertalignments(int argc, const char **argv, const Command &command) {
 
     DBReader<DBKeyType> alnDbr(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
     alnDbr.open(isParquet ? DBReader<DBKeyType>::SORT_BY_ID : DBReader<DBKeyType>::LINEAR_ACCCESS);
+    if (needBacktrace) {
+        for (size_t i = 0; i < alnDbr.getSize(); i++) {
+            const char *entry = alnDbr.getData(i, 0);
+            if (*entry == '\0') {
+                continue;
+            }
+            if (Matcher::parseAlignmentRecord(entry, true).backtrace.empty()) {
+                missingBacktraceError(par);
+            }
+            break;
+        }
+    }
 
     size_t localThreads = 1;
 #ifdef OPENMP
@@ -411,14 +443,11 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                 result.append("\"}, \"alignments\": [\n");
             }
 
-            int row_counter = 0;
             while (*data != '\0') {
                 Matcher::result_t res = Matcher::parseAlignmentRecord(data, true);
                 data = Util::skipLine(data);
                 if (res.backtrace.empty() && needBacktrace == true) {
-                    Debug(Debug::ERROR) << "Backtrace cigar is missing in the alignment result. Please recompute the alignment with the -a flag.\n"
-                                           "Command: mmseqs align " << par.db1 << " " << par.db2 << " " << par.db3 << " " << "alnNew -a\n";
-                    EXIT(EXIT_FAILURE);
+                    missingBacktraceError(par);
                 }
 
                 size_t tHeaderId = tDbrHeader->sequenceReader->getId(res.dbKey);
@@ -629,7 +658,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                     case Parameters::OUTFMT_QSEQ:
                                         if (queryProfile) {
                                             if (isParquet){
-                                                parquetWriter->writeCell(queryProfData, i);
+                                                parquetWriter->writeCell(queryProfData.c_str(), res.qLen, i);
                                             } else {
                                                 result.append(queryProfData.c_str(), res.qLen);
                                             }
@@ -644,14 +673,14 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                     case Parameters::OUTFMT_TSEQ:
                                         if (targetProfile) {
                                             if (isParquet){
-                                                parquetWriter->writeCell(targetProfData, i);
+                                                parquetWriter->writeCell(targetProfData.c_str(), res.dbLen, i);
                                             } else {
                                                 result.append(targetProfData.c_str(), res.dbLen);
-                                            }                                        
+                                            }
                                         } else {
                                             if (isParquet){
                                                 parquetWriter->writeCell(std::string(targetSeqData,  res.dbLen), i);
-                                            } else {                                            
+                                            } else {
                                                 result.append(targetSeqData, res.dbLen);
                                             }
                                         }
@@ -1039,10 +1068,8 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                         EXIT(EXIT_FAILURE);
                 }
                 if (isParquet) {
-                    // row complete, the writer flushes to carquet once enough data is pending
                     parquetWriter->endRow();
                 }
-                row_counter++;
             }
 
             if (format == Parameters::FORMAT_ALIGNMENT_HTML) {

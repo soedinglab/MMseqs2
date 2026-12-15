@@ -143,7 +143,7 @@ public:
     static const int FORMAT_ALIGNMENT_BLAST_WITH_LEN = 2;
     static const int FORMAT_ALIGNMENT_HTML = 3;
     static const int FORMAT_ALIGNMENT_BLAST_TAB_WITH_HEADERS = 4;
-    static const int FORMAT_ALIGNMENT_BLAST_TAB_AS_PARQUET = 5;
+    static const int FORMAT_ALIGNMENT_BLAST_TAB_AS_PARQUET = 6;
 
     // createtsv output format
     static const int OUTPUT_FORMAT_TSV = 0;
@@ -567,6 +567,7 @@ public:
     MultiParam<PseudoCounts> pca;
     MultiParam<PseudoCounts> pcb;
     int profileOutputMode;
+    int profileAuxChannel;
 
     // pickrepprofile / pickconsensusrepfast
     bool switchConsensusRep;
@@ -943,6 +944,7 @@ public:
     PARAMETER(PARAM_PCA)
     PARAMETER(PARAM_PCB)
     PARAMETER(PARAM_PROFILE_OUTPUT_MODE)
+    PARAMETER(PARAM_PROFILE_AUX_CHANNEL)
 
     // pickrepprofile / pickconsensusrepfast
     PARAMETER(PARAM_SWITCH_CONSENSUS_REP)
