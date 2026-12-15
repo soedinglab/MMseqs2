@@ -257,6 +257,7 @@ else ()
     set(ZSTD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd")
     set(CMAKE_INSTALL_LIBDIR bin)
     set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/lib/zstd/build/cmake/CMakeModules")
+    set(ZSTD_HAS_NOEXECSTACK OFF CACHE BOOL "Work around zstd CMake regression" FORCE) # AI sugestion, added to fix non existens of ZSTD_HAS_NOEXECSTACK in ZSTD cmake 
     option(ZSTD_LEGACY_SUPPORT "LEGACY SUPPORT" OFF)
     option(ZSTD_BUILD_STATIC "BUILD STATIC LIBRARIES" ON)
     option(ZSTD_BUILD_SHARED "BUILD SHARED LIBRARIES" OFF)
@@ -265,7 +266,7 @@ else ()
     option(ZSTD_BUILD_CONTRIB "BUILD CONTRIB" OFF)
     option(ZSTD_BUILD_TESTS "BUILD TESTS" OFF)
     include_directories(lib/zstd/lib)
-    add_subdirectory(lib/zstd/build/cmake/lib EXCLUDE_FROM_ALL)
+    add_subdirectory(lib/zstd/build/cmake EXCLUDE_FROM_ALL) # zstd cmake chain now starts on level higher  
     set_target_properties(libzstd_static PROPERTIES COMPILE_FLAGS "${MMSEQS_C_FLAGS}" LINK_FLAGS "${MMSEQS_C_FLAGS}")
     set(ZSTD_LIBRARIES libzstd_static)
 endif()
@@ -281,6 +282,10 @@ add_subdirectory(lib/microtar)
 # tantan
 include_directories(lib/tantan)
 add_subdirectory(lib/tantan)
+
+# carquet
+include_directories(lib/carquet)
+add_subdirectory(lib/carquet)
 
 # simde
 include_directories(lib/simde)
