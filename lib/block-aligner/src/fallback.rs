@@ -349,7 +349,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
     let mut i = 0usize;
     while i < (L - 1) {
         let prev = curr;
-        curr = simd_sllz_i16!(curr, 1);
+        curr = simd_sl_i16!(curr, simd_set1_i16(MIN), 1);
         curr = simd_adds_i16(curr, gap_cost);
         curr = simd_max_i16(curr, prev);
         i += 1;

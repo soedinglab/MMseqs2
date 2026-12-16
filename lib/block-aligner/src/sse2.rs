@@ -265,7 +265,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
 
     for _i in 0..(L - 1) {
         let prev = curr;
-        curr = simd_sl_i16!(curr, _mm_setzero_si128(), 1);
+        curr = simd_sl_i16!(curr, simd_set1_i16(MIN), 1);
         curr = _mm_adds_epi16(curr, gap_cost);
         curr = _mm_max_epi16(curr, prev);
     }
@@ -599,6 +599,15 @@ mod tests {
             let (_, consts) = get_prefix_scan_consts(gap);
             let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
             simd_assert_vec_eq(res, [8, 9, 10, 15, 14, 13, 14, 13]);
+
+            // scores below zero must not be raised by the lanes shifted in
+            let vec = A([-100, -90, -95, -80, -85, -86, -70, -100]);
+            let gap = simd_set1_i16(-1);
+            let (_, consts) = get_prefix_scan_consts(gap);
+            let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -71]);
+            let res = simd_naive_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -71]);
         }
         unsafe { inner(); }
     }

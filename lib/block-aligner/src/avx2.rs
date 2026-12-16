@@ -282,7 +282,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
 
     for _i in 0..(L - 1) {
         let prev = curr;
-        curr = simd_sl_i16!(curr, _mm256_setzero_si256(), 1);
+        curr = simd_sl_i16!(curr, simd_set1_i16(MIN), 1);
         curr = _mm256_adds_epi16(curr, gap_cost);
         curr = _mm256_max_epi16(curr, prev);
     }
@@ -488,6 +488,15 @@ mod tests {
             let (_, consts) = get_prefix_scan_consts(gap);
             let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
             simd_assert_vec_eq(res, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 14, 13, 14, 13]);
+
+            // scores below zero must not be raised by the lanes shifted in
+            let vec = A([-100, -90, -95, -80, -85, -86, -70, -40, -60, -75, -62, -90, -30, -50, -40, -35]);
+            let gap = simd_set1_i16(-1);
+            let (_, consts) = get_prefix_scan_consts(gap);
+            let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -40, -41, -42, -43, -44, -30, -31, -32, -33]);
+            let res = simd_naive_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -40, -41, -42, -43, -44, -30, -31, -32, -33]);
         }
         unsafe { inner(); }
     }
