@@ -187,6 +187,9 @@ s_align BlockAligner::gappedLocalAlign(
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
     if (block_len_cigar(cigar) == 0) { // invalid trace
         delete[] targetRevNumSeq;
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
         local_aln.evalue = -1.0f;
         return local_aln;
     }
@@ -385,6 +388,9 @@ s_align BlockAligner::gappedLocalAlignForward(
 
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
     if (block_len_cigar(cigar) == 0) { // invalid trace
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
         local_aln.evalue = -1.0f;
         return local_aln;
     }
@@ -442,6 +448,9 @@ s_align BlockAligner::gappedLocalAlignBackward(
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
     if (block_len_cigar(cigar) == 0) { // invalid trace
         delete[] targetRevNumSeq;
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
         local_aln.evalue = -1.0f;
         return local_aln;
     }
