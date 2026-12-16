@@ -150,7 +150,7 @@ macro_rules! align_core_gen {
             let mut block_size = state.min_size;
 
             // 32-bit score offsets
-            let mut off = 0i32;
+            let mut off = ORIGIN;
             let mut prev_off;
             let mut off_max = 0i32;
 
@@ -162,7 +162,7 @@ macro_rules! align_core_gen {
 
             let mut i_ckpt = state.i;
             let mut j_ckpt = state.j;
-            let mut off_ckpt = 0i32;
+            let mut off_ckpt = ORIGIN;
 
             // corner value that affects the score when shifting down then right, or right then down
             let mut D_corner = simd_set1_i16(MIN);
@@ -732,7 +732,7 @@ macro_rules! place_block_profile_gen {
                     };
                     D11 = simd_adds_i16(D00, scores);
                     if start_i + i == 0 && start_j + j == 0 {
-                        D11 = simd_insert_i16!(D11, ZERO, 0);
+                        D11 = simd_insert_i16!(D11, ZERO - (ORIGIN as i16), 0);
                     }
 
                     // let C11_open = simd_adds_i16(D10, simd_adds_i16(gap_open_C, gap_extend));
@@ -825,6 +825,8 @@ macro_rules! place_block_profile_gen {
 // increasing step size gives a bit extra speed but results in lower accuracy
 // current settings are fast, at the expense of some accuracy, and step size does not grow
 const STEP: usize = 8;
+// offset of the first block: its scores mostly increase from the origin, so it starts low in the 16-bit range
+const ORIGIN: i32 = 1 << 14;
 const X_DROP_ITER: usize = 2; // make sure that the X-drop iteration is truly met instead of just one "bad" step
 const SHRINK: bool = true; // whether to allow the block size to shrink by powers of 2
 const SHRINK_SUFFIX_LEN: usize = STEP / 4;
@@ -1249,7 +1251,7 @@ impl<const TRACE: bool, const X_DROP: bool> Block<{ TRACE }, { X_DROP }> {
                 let scores = state.matrix.get_scores(c, halfsimd_loadu(query.as_ptr(start_i + i) as _), right);
                 D11 = simd_adds_i16(D00, scores);
                 if start_i + i == 0 && start_j + j == 0 {
-                    D11 = simd_insert_i16!(D11, ZERO, 0);
+                    D11 = simd_insert_i16!(D11, ZERO - (ORIGIN as i16), 0);
                 }
 
                 let C11_open = simd_adds_i16(D10, gap_open);
@@ -1411,7 +1413,7 @@ impl<const TRACE: bool, const X_DROP: bool> Block<{ TRACE }, { X_DROP }> {
                 let pos_bias = simd_adds_i16(reference_bias, query_bias);
                 D11 = simd_adds_i16(D00, simd_adds_i16(simd_adds_i16(scores, scores_3di), pos_bias));
                 if start_i + i == 0 && start_j + j == 0 {
-                    D11 = simd_insert_i16!(D11, ZERO, 0);
+                    D11 = simd_insert_i16!(D11, ZERO - (ORIGIN as i16), 0);
                 }
 
                 let C11_open = simd_adds_i16(D10, gap_open);
@@ -1556,7 +1558,7 @@ impl<const TRACE: bool, const X_DROP: bool> Block<{ TRACE }, { X_DROP }> {
                 let pos_bias = simd_adds_i16(reference_bias, query_bias);
                 D11 = simd_adds_i16(D00, simd_adds_i16(scores, pos_bias));
                 if start_i + i == 0 && start_j + j == 0 {
-                    D11 = simd_insert_i16!(D11, ZERO, 0);
+                    D11 = simd_insert_i16!(D11, ZERO - (ORIGIN as i16), 0);
                 }
 
                 let C11_open = simd_adds_i16(D10, gap_open);
@@ -1727,7 +1729,7 @@ impl<const TRACE: bool, const X_DROP: bool> Block<{ TRACE }, { X_DROP }> {
                 let pos_bias = simd_adds_i16(reference_bias, query_bias);
                 D11 = simd_adds_i16(D00, simd_adds_i16(simd_adds_i16(simd_adds_i16(scores, scores_3di), scores_12st), pos_bias));
                 if start_i + i == 0 && start_j + j == 0 {
-                    D11 = simd_insert_i16!(D11, ZERO, 0);
+                    D11 = simd_insert_i16!(D11, ZERO - (ORIGIN as i16), 0);
                 }
 
                 let C11_open = simd_adds_i16(D10, gap_open);
@@ -1998,6 +2000,9 @@ impl Trace {
     ///
     /// When aligning `q` against `r`, this represents the edits to go from `r` to `q`.
     /// Matches and mismatches are both represented with `M`.
+    ///
+    /// The CIGAR string is left empty if the traceback is invalid, i.e. it leaves the computed
+    /// blocks. Callers must check its length before use.
     pub fn cigar(&self, i: usize, j: usize, cigar: &mut Cigar) {
         self.cigar_core::<false>(i, j, None, None, cigar);
     }
@@ -2007,11 +2012,15 @@ impl Trace {
     ///
     /// When aligning `q` against `r`, this represents the edits to go from `r` to `q`.
     /// Matches are represented using `=` and mismatches are represented using `X`.
+    ///
+    /// The CIGAR string is left empty if the traceback is invalid, i.e. it leaves the computed
+    /// blocks. Callers must check its length before use.
     pub fn cigar_eq(&self, query: &PaddedBytes, reference: &PaddedBytes, i: usize, j: usize, cigar: &mut Cigar) {
         self.cigar_core::<true>(i, j, Some(query), Some(reference), cigar);
     }
 
     fn cigar_core<const EQ: bool>(&self, mut i: usize, mut j: usize, q: Option<&PaddedBytes>, r: Option<&PaddedBytes>, cigar: &mut Cigar) {
+        let (end_i, end_j) = (i, j);
         assert!(i <= self.query_len && j <= self.reference_len, "Traceback cigar end position must be in bounds!");
         if EQ {
             assert!(q.is_some() && r.is_some());
@@ -2107,6 +2116,8 @@ impl Trace {
             while i > 0 || j > 0 {
                 // find the current block that contains (i, j)
                 loop {
+                    // the CIGAR is left empty if the trace is invalid, i.e. leaves the computed blocks
+                    if block_idx == 0 { cigar.clear(end_i, end_j); return; }
                     block_idx -= 1;
                     block_i = *self.block_start.as_ptr().add(block_idx * 2) as usize;
                     block_j = *self.block_start.as_ptr().add(block_idx * 2 + 1) as usize;
@@ -2114,7 +2125,7 @@ impl Trace {
                     block_width = *self.block_size.as_ptr().add(block_idx * 2 + 1) as usize;
                     trace_idx -= block_width * block_height / L;
 
-                    if i >= block_i && j >= block_j {
+                    if i >= block_i && j >= block_j && i < block_i + block_height && j < block_j + block_width {
                         right = ((*self.right.as_ptr().add(block_idx / 64) >> (block_idx % 64)) & 0b1) as usize;
                         break;
                     }
@@ -2141,6 +2152,7 @@ impl Trace {
                         } else {
                             lut_entry.0
                         };
+                        if i < lut_entry.1 || j < lut_entry.2 { cigar.clear(end_i, end_j); return; }
                         i -= lut_entry.1;
                         j -= lut_entry.2;
                         table = lut_entry.3;
@@ -2165,6 +2177,7 @@ impl Trace {
                         } else {
                             lut_entry.0
                         };
+                        if i < lut_entry.1 || j < lut_entry.2 { cigar.clear(end_i, end_j); return; }
                         i -= lut_entry.1;
                         j -= lut_entry.2;
                         table = lut_entry.3;

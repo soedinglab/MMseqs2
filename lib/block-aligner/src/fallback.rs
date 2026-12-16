@@ -11,9 +11,9 @@ pub type TraceType = i16;
 pub const L: usize = 8;
 pub const L_BYTES: usize = L * 2;
 pub const HALFSIMD_MUL: usize = 2;
-// using min = 0 is faster, but restricts range of scores (and restricts the max block size)
-pub const ZERO: i16 = 1 << 14;
-pub const MIN: i16 = 0;
+// min is the lowest score, so that it cannot exceed the score of a computed cell
+pub const ZERO: i16 = 0;
+pub const MIN: i16 = i16::MIN;
 
 #[inline]
 pub fn to_i16x8(x: Simd) -> [i16; L] {
@@ -349,7 +349,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
     let mut i = 0usize;
     while i < (L - 1) {
         let prev = curr;
-        curr = simd_sllz_i16!(curr, 1);
+        curr = simd_sl_i16!(curr, simd_set1_i16(MIN), 1);
         curr = simd_adds_i16(curr, gap_cost);
         curr = simd_max_i16(curr, prev);
         i += 1;
@@ -359,7 +359,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
 
 #[inline]
 pub unsafe fn simd_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _c: PrefixScanConsts) -> Simd {
-    let mut shift1 = simd_sllz_i16!(R_max, 1);
+    let mut shift1 = simd_sl_i16!(R_max, simd_set1_i16(MIN), 1);
     shift1 = simd_adds_i16(shift1, gap_cost);
     shift1 = simd_max_i16(shift1, R_max);
 
@@ -375,11 +375,11 @@ pub unsafe fn simd_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _c: PrefixScanCo
     let gc_shl1 = from_i16x8(gc_shl1);
     let gc_shl2 = from_i16x8(gc_shl2);
 
-    let mut shift2 = simd_sllz_i16!(shift1, 2);
+    let mut shift2 = simd_sl_i16!(shift1, simd_set1_i16(MIN), 2);
     shift2 = simd_adds_i16(shift2, gc_shl1);
     shift2 = simd_max_i16(shift2, shift1);
 
-    let mut shift4 = simd_sllz_i16!(shift2, 4);
+    let mut shift4 = simd_sl_i16!(shift2, simd_set1_i16(MIN), 4);
     shift4 = simd_adds_i16(shift4, gc_shl2);
     shift4 = simd_max_i16(shift4, shift2);
 

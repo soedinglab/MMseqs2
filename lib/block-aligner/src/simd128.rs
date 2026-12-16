@@ -9,9 +9,9 @@ pub type TraceType = i16;
 pub const L: usize = 8;
 pub const L_BYTES: usize = L * 2;
 pub const HALFSIMD_MUL: usize = 2;
-// using min = 0 is faster, but restricts range of scores (and restricts the max block size)
-pub const ZERO: i16 = 1 << 14;
-pub const MIN: i16 = 0;
+// min is the lowest score, so that it cannot exceed the score of a computed cell
+pub const ZERO: i16 = 0;
+pub const MIN: i16 = i16::MIN;
 
 // Note: SIMD vectors treated as little-endian
 
@@ -255,7 +255,7 @@ pub unsafe fn simd_naive_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_
 
     for _i in 0..(L - 1) {
         let prev = curr;
-        curr = simd_sllz_i16!(curr, 1);
+        curr = simd_sl_i16!(curr, simd_set1_i16(MIN), 1);
         curr = i16x8_add_sat(curr, gap_cost);
         curr = i16x8_max(curr, prev);
     }
@@ -282,13 +282,13 @@ pub unsafe fn get_prefix_scan_consts(gap: Simd) -> (Simd, PrefixScanConsts) {
 #[inline]
 #[allow(non_snake_case)]
 pub unsafe fn simd_prefix_scan_i16(R_max: Simd, gap_cost: Simd, _gap_cost_lane: PrefixScanConsts) -> Simd {
-    let mut shift1 = simd_sllz_i16!(R_max, 1);
+    let mut shift1 = simd_sl_i16!(R_max, simd_set1_i16(MIN), 1);
     shift1 = i16x8_add_sat(shift1, gap_cost);
     shift1 = i16x8_max(shift1, R_max);
-    let mut shift2 = simd_sllz_i16!(shift1, 2);
+    let mut shift2 = simd_sl_i16!(shift1, simd_set1_i16(MIN), 2);
     shift2 = i16x8_add_sat(shift2, i16x8_shl(gap_cost, 1));
     shift2 = i16x8_max(shift1, shift2);
-    let mut shift4 = simd_sllz_i16!(shift2, 4);
+    let mut shift4 = simd_sl_i16!(shift2, simd_set1_i16(MIN), 4);
     shift4 = i16x8_add_sat(shift4, i16x8_shl(gap_cost, 2));
     shift4 = i16x8_max(shift2, shift4);
 
@@ -558,6 +558,15 @@ mod tests {
             let (_, consts) = get_prefix_scan_consts(gap);
             let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
             simd_assert_vec_eq(res, [8, 9, 10, 15, 14, 13, 14, 13]);
+
+            // scores below zero must not be raised by the lanes shifted in
+            let vec = A([-100, -90, -95, -80, -85, -86, -70, -100]);
+            let gap = simd_set1_i16(-1);
+            let (_, consts) = get_prefix_scan_consts(gap);
+            let res = simd_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -71]);
+            let res = simd_naive_prefix_scan_i16(simd_load(vec.0.as_ptr() as *const Simd), gap, consts);
+            simd_assert_vec_eq(res, [-100, -90, -91, -80, -81, -82, -70, -71]);
         }
         unsafe { inner(); }
     }
