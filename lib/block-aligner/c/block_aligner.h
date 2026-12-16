@@ -623,7 +623,7 @@ void block_align_3di_12st_aa_trace(BlockHandle b,
 struct AlignResult block_res_aa_trace(BlockHandle b);
 
 /**
- *Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback.
+ *Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback. The CIGAR string is left empty if the traceback is invalid, so check its length before use.
  */
 void block_cigar_aa_trace(BlockHandle b,
                           uintptr_t query_idx,
@@ -631,7 +631,7 @@ void block_cigar_aa_trace(BlockHandle b,
                           struct Cigar *cigar);
 
 /**
- *Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback containing =/X.
+ *Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback containing =/X. The CIGAR string is left empty if the traceback is invalid, so check its length before use.
  */
 void block_cigar_eq_aa_trace(BlockHandle b,
                              const struct PaddedBytes *q,
@@ -727,7 +727,7 @@ void block_align_3di_12st_aa_trace_xdrop(BlockHandle b,
 struct AlignResult block_res_aa_trace_xdrop(BlockHandle b);
 
 /**
- *Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback.
+ *Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback. The CIGAR string is left empty if the traceback is invalid, so check its length before use.
  */
 void block_cigar_aa_trace_xdrop(BlockHandle b,
                                 uintptr_t query_idx,
@@ -735,7 +735,7 @@ void block_cigar_aa_trace_xdrop(BlockHandle b,
                                 struct Cigar *cigar);
 
 /**
- *Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback containing =/X.
+ *Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback containing =/X. The CIGAR string is left empty if the traceback is invalid, so check its length before use.
  */
 void block_cigar_eq_aa_trace_xdrop(BlockHandle b,
                                    const struct PaddedBytes *q,

@@ -499,9 +499,9 @@ gen_functions!(
     block_res_aa_trace,
     "Retrieves the result of global alignment of two amino acid strings, with traceback.",
     block_cigar_aa_trace,
-    "Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback.",
+    "Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback. The CIGAR string is left empty if the traceback is invalid, so check its length before use.",
     block_cigar_eq_aa_trace,
-    "Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback containing =/X.",
+    "Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback containing =/X. The CIGAR string is left empty if the traceback is invalid, so check its length before use.",
     block_free_aa_trace,
     "Frees the block used for global alignment of two amino acid strings, with traceback.",
     AAMatrix, AAProfile, true, false
@@ -523,9 +523,9 @@ gen_functions!(
     block_res_aa_trace_xdrop,
     "Retrieves the result of X-drop alignment of two amino acid strings, with traceback.",
     block_cigar_aa_trace_xdrop,
-    "Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback.",
+    "Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback. The CIGAR string is left empty if the traceback is invalid, so check its length before use.",
     block_cigar_eq_aa_trace_xdrop,
-    "Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback containing =/X.",
+    "Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback containing =/X. The CIGAR string is left empty if the traceback is invalid, so check its length before use.",
     block_free_aa_trace_xdrop,
     "Frees the block used for X-drop alignment of two amino acid strings, with traceback.",
     AAMatrix, AAProfile, true, true

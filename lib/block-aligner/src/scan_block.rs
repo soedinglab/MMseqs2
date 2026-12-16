@@ -2000,6 +2000,9 @@ impl Trace {
     ///
     /// When aligning `q` against `r`, this represents the edits to go from `r` to `q`.
     /// Matches and mismatches are both represented with `M`.
+    ///
+    /// The CIGAR string is left empty if the traceback is invalid, i.e. it leaves the computed
+    /// blocks. Callers must check its length before use.
     pub fn cigar(&self, i: usize, j: usize, cigar: &mut Cigar) {
         self.cigar_core::<false>(i, j, None, None, cigar);
     }
@@ -2009,6 +2012,9 @@ impl Trace {
     ///
     /// When aligning `q` against `r`, this represents the edits to go from `r` to `q`.
     /// Matches are represented using `=` and mismatches are represented using `X`.
+    ///
+    /// The CIGAR string is left empty if the traceback is invalid, i.e. it leaves the computed
+    /// blocks. Callers must check its length before use.
     pub fn cigar_eq(&self, query: &PaddedBytes, reference: &PaddedBytes, i: usize, j: usize, cigar: &mut Cigar) {
         self.cigar_core::<true>(i, j, Some(query), Some(reference), cigar);
     }
