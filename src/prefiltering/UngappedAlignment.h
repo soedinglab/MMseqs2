@@ -6,7 +6,7 @@
 #define MMSEQS_DIAGONALMATCHER_H
 
 #include "SubstitutionMatrix.h"
-#include "CacheFriendlyOperations.h"
+#include "FastHighBitMatcher.h"
 #include "SequenceLookup.h"
 class UngappedAlignment {
 

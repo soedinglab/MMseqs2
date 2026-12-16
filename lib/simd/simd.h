@@ -997,6 +997,65 @@ static inline bool simdi32_eq_all(const simd_int a, const simd_int b) {
 #endif
 }
 
+// 4-way 128-bit open-addressed duplicate detector for 31-bit entries (bit 31 must be 0).
+// Slot encoding: 0 = empty, key = seen once, (key | 0x80000000u) = emitted.
+// Returns 1 iff `entry` should be emitted (2nd occurrence of a non-zero low-16b diag, or 1st diag == 0).
+// `ht` must be 16-byte aligned with power-of-2 bucket count (`bucketMask + 1`) and `hashShift = 32 - log2(buckets)`.
+static inline uint32_t simdi32_dedup4_128(
+        uint32_t *ht, uint32_t bucketMask, uint32_t hashShift, uint32_t entry) {
+    uint32_t bIdx = (entry * 2654435761u) >> hashShift;
+    const uint32_t isDiag0 = (uint32_t)((entry & 0xFFFFu) == 0);
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+    const uint32x4_t vZero  = vdupq_n_u32(0u);
+    const uint32x4_t vOne   = vdupq_n_u32(1u);
+    const uint32x4_t vTwo   = vdupq_n_u32(2u);
+    const uint32x4_t vMsb   = vdupq_n_u32(0x80000000u);
+    const uint32x4_t vEntry = vdupq_n_u32(entry);
+    for (;;) {
+        uint32_t *slotPtr          = ht + ((size_t)bIdx << 2);
+        const uint32x4_t b         = vld1q_u32(slotPtr);
+        const uint32x4_t eqZero    = vceqzq_u32(b);
+        // Mask out empty slots so entry == 0 (localId=0, diag=0) never matches empty slots.
+        const uint32x4_t eqKey     = vbicq_u32(vceqq_u32(vbicq_u32(b, vMsb), vEntry), eqZero);
+        // Slots fill left-to-right (eqZero is a suffix), so vext shifts eqZero right to isolate its first lane.
+        const uint32x4_t firstZero = vbicq_u32(eqZero, vextq_u32(vZero, eqZero, 3));
+        const uint32x4_t stVec     = vbslq_u32(
+            eqKey, vorrq_u32(vandq_u32(b, vMsb), vOne), vandq_u32(firstZero, vTwo));
+        const uint32_t status = vaddvq_u32(stVec);
+        if (__builtin_expect(status != 0, 1)) {
+            const uint32_t matched        = status & 1u;
+            const uint32_t alreadyEmitted = status >> 31;
+            const uint32_t seenOrDiag0    = matched | isDiag0;
+            const uint32x4_t sel          = vbslq_u32(vdupq_n_u32(0u - matched), eqKey, firstZero);
+            vst1q_u32(slotPtr, vbslq_u32(sel, vdupq_n_u32(entry | (seenOrDiag0 << 31)), b));
+            return seenOrDiag0 & (alreadyEmitted ^ 1u);
+        }
+        bIdx = (bIdx + 1u) & bucketMask;
+    }
+#else
+    const __m128i vZero     = _mm_setzero_si128();
+    const __m128i vMask7FFF = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128i vEntry    = _mm_set1_epi32((int)entry);
+    for (;;) {
+        uint32_t *slotPtr        = ht + ((size_t)bIdx << 2);
+        const __m128i b          = _mm_load_si128((const __m128i *)slotPtr);
+        const __m128i eqZero     = _mm_cmpeq_epi32(b, vZero);
+        const __m128i eqKey      = _mm_andnot_si128(eqZero, _mm_cmpeq_epi32(_mm_and_si128(b, vMask7FFF), vEntry));
+        const unsigned int zMask = (unsigned int)_mm_movemask_ps(_mm_castsi128_ps(eqZero));
+        const unsigned int kMask = (unsigned int)_mm_movemask_ps(_mm_castsi128_ps(eqKey));
+        if (__builtin_expect((zMask | kMask) != 0, 1)) {
+            const uint32_t matched        = (uint32_t)(kMask != 0);
+            const uint32_t lane           = (uint32_t)__builtin_ctz(matched ? kMask : zMask);
+            const uint32_t alreadyEmitted = slotPtr[lane] >> 31;
+            const uint32_t seenOrDiag0    = matched | isDiag0;
+            slotPtr[lane]                 = entry | (seenOrDiag0 << 31);
+            return seenOrDiag0 & (alreadyEmitted ^ 1u);
+        }
+        bIdx = (bIdx + 1u) & bucketMask;
+    }
+#endif
+}
+
 // lanes moved up by N, zeros into the lowest N lanes
 template <int N>
 static inline simd_float simdf32_shiftl_lanes(const simd_float a) {
