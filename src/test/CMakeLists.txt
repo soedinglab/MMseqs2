@@ -11,6 +11,7 @@ set(TESTS
         TestCounting.cpp
         TestDBReader.cpp
         TestDBReaderIndexSerialization.cpp
+        TestBatchedDiagonalScoring.cpp
         TestDiagonalScoring.cpp
         TestDiagonalScoringPerformance.cpp
         TestKmerGenerator.cpp

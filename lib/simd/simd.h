@@ -1578,4 +1578,184 @@ inline float ScalarProd20(const float* qi, const float* tj) {
 //            + tj[18] * qi[18] + tj[19] * qi[19];
 }
 
+
+// ---------------------------------------------------------------------------
+// Batched 8-bit saturating ungapped diagonal scoring (8 positions x 16 lanes).
+// Each aligned 32-byte column holds signed score deltas; sentinel index 31 is 0.
+// Running scores and maxima use signed bytes shifted by -128 (range [0, 255]),
+// so one signed saturating add implements the clipped [0, 255] recurrence.
+// Uniform 16-lane width keeps posMatches in L1D, matches core LFB concurrency,
+// and avoids register spills / tail-padding bloat on AVX2 and AVX-512.
+// ---------------------------------------------------------------------------
+#define UNGAPPED_SIMD_LANES 16
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+typedef int8x16_t ungapped_vec_t;
+#define ungapped_set1_epi8(x) vdupq_n_s8((int8_t)(x))
+#define ungapped_store(p, v) vst1q_s8((int8_t *)(p), (v))
+#else
+typedef __m128i ungapped_vec_t;
+#define ungapped_set1_epi8(x) _mm_set1_epi8(x)
+#define ungapped_store(p, v) _mm_store_si128((__m128i *)(p), (v))
+#endif
+
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+#define UNGAPPED_HAS_PAIR32 1
+
+static inline void simdui8_load_transpose16x8_neon(
+        const unsigned char * const *ptrs, size_t pos, uint8x16_t cols[8]) {
+    uint16x8_t b[8];
+    for (unsigned int k = 0; k < 8u; k += 2u) {
+        const uint8x16_t r0 = vcombine_u8(vld1_u8(ptrs[k]      + pos), vld1_u8(ptrs[k + 8u] + pos));
+        const uint8x16_t r1 = vcombine_u8(vld1_u8(ptrs[k + 1u] + pos), vld1_u8(ptrs[k + 9u] + pos));
+        b[k]      = vreinterpretq_u16_u8(vtrn1q_u8(r0, r1));
+        b[k + 1u] = vreinterpretq_u16_u8(vtrn2q_u8(r0, r1));
+    }
+    for (unsigned int g = 0; g < 8u; g += 4u) {
+        for (unsigned int j = 0; j < 2u; ++j) {
+            const uint16x8_t x = b[g + j], y = b[g + j + 2u];
+            b[g + j] = vtrn1q_u16(x, y); b[g + j + 2u] = vtrn2q_u16(x, y);
+        }
+    }
+    for (unsigned int k = 0; k < 4u; ++k) {
+        const uint32x4_t x = vreinterpretq_u32_u16(b[k]), y = vreinterpretq_u32_u16(b[k + 4u]);
+        cols[k]      = vreinterpretq_u8_u32(vtrn1q_u32(x, y));
+        cols[k + 4u] = vreinterpretq_u8_u32(vtrn2q_u32(x, y));
+    }
+}
+
+static inline void simdui8_mask_cols16x8_neon(uint8x16_t cols[8], const unsigned int *lens, size_t pos) {
+    const uint32x4_t vPos = vdupq_n_u32((uint32_t)pos);
+    uint16x4_t r[4];
+    for (unsigned int i = 0; i < 4u; ++i) {
+        r[i] = vqmovn_u32(vqsubq_u32(vld1q_u32(lens + (i << 2)), vPos));
+    }
+    uint8x16_t vRem = vcombine_u8(vqmovn_u16(vcombine_u16(r[0], r[1])), vqmovn_u16(vcombine_u16(r[2], r[3])));
+    const uint8x16_t v31 = vdupq_n_u8(31), vOne = vdupq_n_u8(1);
+    for (unsigned int p = 0; p < 8u; ++p) {
+        cols[p] = vbslq_u8(vceqzq_u8(vRem), v31, cols[p]);
+        vRem = vqsubq_u8(vRem, vOne);
+    }
+}
+
+// Interleave two independent groups and reuse each 32-byte profile load across all 32 lanes.
+#if defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) void simdui8_score_block32x8_neon(
+#else
+static inline void simdui8_score_block32x8_neon(
+#endif
+        const unsigned char * const *p0, const unsigned int *l0,
+        const unsigned char * const *p1, const unsigned int *l1,
+        size_t pos, const unsigned char *prof32,
+        int8x16_t *score0, int8x16_t *max0, int8x16_t *score1, int8x16_t *max1) {
+    uint8x16_t c0[8], c1[8];
+    simdui8_load_transpose16x8_neon(p0, pos, c0);
+    if (l0 != NULL) {
+        simdui8_mask_cols16x8_neon(c0, l0, pos);
+    }
+    simdui8_load_transpose16x8_neon(p1, pos, c1);
+    if (l1 != NULL) {
+        simdui8_mask_cols16x8_neon(c1, l1, pos);
+    }
+    int8x16_t s0 = *score0, m0 = *max0;
+    int8x16_t s1 = *score1, m1 = *max1;
+    for (unsigned int p = 0; p < 8u; ++p) {
+        const uint8x16x2_t tbl = vld1q_u8_x2(prof32 + (p << 5));
+        s0 = vqaddq_s8(s0, vreinterpretq_s8_u8(vqtbl2q_u8(tbl, c0[p])));
+        s1 = vqaddq_s8(s1, vreinterpretq_s8_u8(vqtbl2q_u8(tbl, c1[p])));
+        m0 = vmaxq_s8(m0, s0);
+        m1 = vmaxq_s8(m1, s1);
+    }
+    *score0 = s0; *max0 = m0;
+    *score1 = s1; *max1 = m1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) void simdui8_score_block8(
+#else
+static inline void simdui8_score_block8(
+#endif
+        const unsigned char * const *ptrs, const unsigned int *lens, size_t pos,
+        const unsigned char *prof32,
+        int8x16_t *score, int8x16_t *maxVec) {
+    uint8x16_t cols[8];
+    simdui8_load_transpose16x8_neon(ptrs, pos, cols);
+    if (lens != NULL) {
+        simdui8_mask_cols16x8_neon(cols, lens, pos);
+    }
+    int8x16_t s = *score, m = *maxVec;
+    for (unsigned int p = 0; p < 8u; ++p) {
+        const uint8x16x2_t tbl = vld1q_u8_x2(prof32 + (p << 5));
+        s = vqaddq_s8(s, vreinterpretq_s8_u8(vqtbl2q_u8(tbl, cols[p])));
+        m = vmaxq_s8(m, s);
+    }
+    *score = s; *maxVec = m;
+}
+#else
+static inline void simdui8_transpose16x8_sse(const unsigned char * const *ptrs, size_t pos, __m128i cols[8]) {
+    __m128i r[8], a[8], b[8], c[8];
+    for (unsigned int k = 0; k < 8u; ++k) {
+        r[k] = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(ptrs[k] + pos)),
+                                  _mm_loadl_epi64((const __m128i *)(ptrs[k + 8u] + pos)));
+    }
+    for (unsigned int k = 0; k < 4u; ++k) { a[k] = _mm_unpacklo_epi8(r[2*k], r[2*k+1]);  a[k+4] = _mm_unpackhi_epi8(r[2*k], r[2*k+1]); }
+    for (unsigned int k = 0; k < 4u; ++k) { b[k] = _mm_unpacklo_epi16(a[2*k], a[2*k+1]); b[k+4] = _mm_unpackhi_epi16(a[2*k], a[2*k+1]); }
+    for (unsigned int k = 0; k < 4u; ++k) { c[k] = _mm_unpacklo_epi32(b[2*k], b[2*k+1]); c[k+4] = _mm_unpackhi_epi32(b[2*k], b[2*k+1]); }
+    for (unsigned int k = 0; k < 4u; ++k) {
+        unsigned int out = ((k & 1u) << 2) | (k & 2u);
+        cols[out] = _mm_unpacklo_epi64(c[2*k], c[2*k+1]); cols[out + 1] = _mm_unpackhi_epi64(c[2*k], c[2*k+1]);
+    }
+}
+
+static inline void simdui8_mask_cols16x8_sse(__m128i cols[8], const unsigned int *lens, size_t pos) {
+    const __m128i vPos = _mm_set1_epi32((int)pos);
+    __m128i d[4];
+    for (unsigned int i = 0; i < 4u; ++i) {
+        d[i] = _mm_sub_epi32(_mm_loadu_si128((const __m128i *)(lens + (i << 2))), vPos);
+    }
+    __m128i vRem = _mm_packus_epi16(_mm_packs_epi32(d[0], d[1]), _mm_packs_epi32(d[2], d[3]));
+    const __m128i vZero = _mm_setzero_si128(), vOne = _mm_set1_epi8(1), v31 = _mm_set1_epi8(31);
+    for (unsigned int p = 0; p < 8u; ++p) {
+        cols[p] = _mm_blendv_epi8(cols[p], v31, _mm_cmpeq_epi8(vRem, vZero));
+        vRem = _mm_subs_epu8(vRem, vOne);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) void simdui8_score_block8(
+#else
+static inline void simdui8_score_block8(
+#endif
+        const unsigned char * const *ptrs, const unsigned int *lens, size_t pos,
+        const unsigned char *prof32,
+        ungapped_vec_t *score, ungapped_vec_t *maxVec) {
+    __m128i cols[8];
+    simdui8_transpose16x8_sse(ptrs, pos, cols);
+    if (lens != NULL) {
+        simdui8_mask_cols16x8_sse(cols, lens, pos);
+    }
+#if defined(AVX512)
+    const __m128i v15 = _mm_set1_epi8(15);
+#else
+    const __m128i vNeg16 = _mm_set1_epi8(-16), v80 = _mm_set1_epi8((char)0x80);
+#endif
+    __m128i s = *score, m = *maxVec;
+    for (unsigned int p = 0; p < 8u; ++p) {
+        const __m128i *pCol = (const __m128i *)(prof32 + (p << 5));
+        const __m128i p0 = _mm_load_si128(pCol), p1 = _mm_load_si128(pCol + 1);
+        const __m128i idx = cols[p];
+#if defined(AVX512)
+        const __m128i sub = _mm_mask_shuffle_epi8(_mm_shuffle_epi8(p0, idx), _mm_cmpgt_epi8_mask(idx, v15), p1, idx);
+#else
+        // Two-table 32-entry PSHUFB lookup: bit 7 of (idx - 16) zeroes the non-matching 16-entry half.
+        const __m128i idx1 = _mm_adds_epi8(idx, vNeg16);
+        const __m128i sub  = _mm_or_si128(_mm_shuffle_epi8(p0, _mm_xor_si128(idx1, v80)), _mm_shuffle_epi8(p1, idx1));
+#endif
+        s = _mm_adds_epi8(s, sub);
+        m = _mm_max_epi8(m, s);
+    }
+    *score = s; *maxVec = m;
+}
+#endif
+
+
 #endif //SIMD_H
