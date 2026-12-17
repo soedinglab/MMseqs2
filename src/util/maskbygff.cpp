@@ -1,6 +1,9 @@
 #include <string>
 #include <fstream>
 #include <climits>
+#include <map>
+#include <vector>
+#include <algorithm>
 
 #include "DBReader.h"
 #include "DBWriter.h"
@@ -12,12 +15,14 @@ int maskbygff(int argc, const char **argv, const Command& command) {
     par.parseParameters(argc, argv, command, true, 0, 0);
 
     DBReader<std::string> reader(par.db2.c_str(), par.db2Index.c_str(), par.threads,
-                                 DBReader<std::string>::USE_DATA | DBReader<std::string>::USE_WRITABLE);
+                                 DBReader<std::string>::USE_INDEX | DBReader<std::string>::USE_DATA);
     reader.open(DBReader<std::string>::NOSORT);
 
     bool shouldCompareType = par.gffType.length() > 0;
 
     size_t entries_num = 0;
+    // reader id -> 0-based inclusive intervals to mask
+    std::map<size_t, std::vector<std::pair<size_t, size_t> > > intervals;
 
     std::ifstream  gffFile(par.db1);
     std::string gffLine;
@@ -75,16 +80,18 @@ int maskbygff(int argc, const char **argv, const Command& command) {
             return EXIT_FAILURE;
         }
 
-        char* body = reader.getData(id, 0);
-        for (char* i = body + start; i <= body + end; ++i)
-        {
-            *i = 'X';
+        size_t seqLen = reader.getSeqLen(id);
+        if (start >= seqLen) {
+            Debug(Debug::WARNING) << "Start position beyond sequence length in line " << entries_num << "!\n";
+            continue;
         }
+        end = std::min(end, seqLen - 1);
+        intervals[id].emplace_back(start, end);
 
     }
     gffFile.close();
 
-    DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), 1, par.compressed, reader.getDbtype());
+    DBWriter writer(par.db3.c_str(), par.db3Index.c_str(), 1, par.compressed, reader.getDecodedDbtype());
     writer.open();
 
     DBReader<std::string> headerReader(par.hdr2.c_str(), par.hdr2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
@@ -97,7 +104,16 @@ int maskbygff(int argc, const char **argv, const Command& command) {
         DBKeyType id = static_cast<DBKeyType>(par.identifierOffset) + static_cast<DBKeyType>(i);
 
         // ignore nulls
-        writer.writeData(reader.getData(i, 0), reader.getEntryLen(i) - 1, id);
+        std::map<size_t, std::vector<std::pair<size_t, size_t> > >::const_iterator it = intervals.find(i);
+        if (it == intervals.end()) {
+            writer.writeData(reader.getData(i, 0), reader.getEntryLen(i) - 1, id);
+        } else {
+            std::string seq(reader.getData(i, 0), reader.getEntryLen(i) - 1);
+            for (size_t j = 0; j < it->second.size(); ++j) {
+                std::fill(seq.begin() + it->second[j].first, seq.begin() + it->second[j].second + 1, 'X');
+            }
+            writer.writeData(seq.c_str(), seq.size(), id);
+        }
         headerWriter.writeData(headerReader.getData(i, 0), headerReader.getEntryLen(i) - 1, id);
     }
     headerWriter.close();
