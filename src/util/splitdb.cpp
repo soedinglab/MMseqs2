@@ -26,7 +26,7 @@ int splitdb(int argc, const char **argv, const Command& command) {
 
     for (int split = 0; split < par.split; split++) {
         std::string outDb = par.db2 + "_" + SSTR(split) + "_" + SSTR(par.split);
-        DBWriter writer(outDb.c_str(), std::string(outDb + ".index").c_str(), 1, par.compressed, dbr.getDbtype());
+        DBWriter writer(outDb.c_str(), std::string(outDb + ".index").c_str(), 1, par.compressed, dbr.getDecodedDbtype());
         writer.open();
 
         size_t startIndex = 0;

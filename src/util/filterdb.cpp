@@ -103,7 +103,7 @@ int filterdb(int argc, const char **argv, const Command &command) {
     DBReader<DBKeyType> reader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
     reader.open(DBReader<DBKeyType>::LINEAR_ACCCESS);
 
-    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, reader.getDbtype());
+    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, reader.getDecodedDbtype());
     writer.open();
 
     // FILE_FILTERING

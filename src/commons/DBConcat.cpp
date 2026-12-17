@@ -54,7 +54,7 @@ DBConcat::DBConcat(const std::string &dataFileNameA, const std::string &indexFil
 
     DBWriter* concatWriter = NULL;
     if (write == true) {
-        concatWriter = new DBWriter(dataFileNameC.c_str(), indexFileNameC.c_str(), threads, Parameters::WRITER_ASCII_MODE, dbA.getDbtype());
+        concatWriter = new DBWriter(dataFileNameC.c_str(), indexFileNameC.c_str(), threads, Parameters::WRITER_ASCII_MODE, dbA.getDecodedDbtype());
         concatWriter->open();
     }
 

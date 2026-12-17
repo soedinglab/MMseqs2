@@ -38,7 +38,7 @@ int extractalignedregion(int argc, const char **argv, const Command& command) {
     DBReader<DBKeyType> alndbr(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
     alndbr.open(DBReader<DBKeyType>::LINEAR_ACCCESS);
 
-    DBWriter dbw(par.db4.c_str(), par.db4Index.c_str(), static_cast<unsigned int>(par.threads), par.compressed, tdbr->getDbtype());
+    DBWriter dbw(par.db4.c_str(), par.db4Index.c_str(), static_cast<unsigned int>(par.threads), par.compressed, tdbr->getDecodedDbtype());
     dbw.open();
     Debug::Progress progress(alndbr.getSize());
 

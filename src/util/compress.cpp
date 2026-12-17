@@ -22,7 +22,7 @@ int doCompression(int argc, const char **argv, const Command& command, bool shou
         return EXIT_SUCCESS;
     }
 
-    int dbtype = reader.getDbtype();
+    int dbtype = reader.getDecodedDbtype();
     dbtype = shouldCompress ? dbtype | (1 << 31) : dbtype & ~(1 << 31);
     DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), par.threads, shouldCompress, dbtype);
     writer.open();

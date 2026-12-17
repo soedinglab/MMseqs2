@@ -405,6 +405,11 @@ public:
         return dbtype;
     }
 
+    // dbtype for writing out what getData() returns: GPU databases are decoded to letters on read
+    int getDecodedDbtype() const {
+        return dbtype & ~static_cast<int>(Parameters::DBTYPE_EXTENDED_GPU << 16);
+    }
+
     static inline uint16_t getExtendedDbtype(int dbtype) {
         // remove first (compressed) and last bit (compatbility for compressed)
         return (uint16_t)((uint32_t)dbtype >> 16) & 0x7FFE;

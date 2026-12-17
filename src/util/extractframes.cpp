@@ -57,7 +57,7 @@ int extractframes(int argc, const char **argv, const Command& command) {
     DBReader<DBKeyType> reader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
     reader.open(DBReader<DBKeyType>::NOSORT);
 
-    int outputDbtype = reader.getDbtype();
+    int outputDbtype = reader.getDecodedDbtype();
     if (par.translate) {
         outputDbtype = Parameters::DBTYPE_AMINO_ACIDS;
     }

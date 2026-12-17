@@ -35,7 +35,7 @@ int mergedbs(int argc, const char **argv, const Command& command) {
         filesToMerge[i]->open(DBReader<DBKeyType>::NOSORT);
     }
 
-    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), 1, par.compressed, filesToMerge[0]->getDbtype());
+    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), 1, par.compressed, filesToMerge[0]->getDecodedDbtype());
     writer.open();
 
     Debug(Debug::INFO) << "Merging the results to " << par.db2.c_str() << "\n";

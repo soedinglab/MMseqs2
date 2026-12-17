@@ -29,12 +29,12 @@ int createclusearchdb(int argc, const char **argv, const Command& command) {
         std::string repDbSeqIdx = par.db3 + suffixes[prefix] + ".index";
 
         DBWriter dbwRep(repDbSeq.c_str(), repDbSeqIdx.c_str(), static_cast<unsigned int>(par.threads), par.compressed,
-                        reader.getDbtype());
+                        reader.getDecodedDbtype());
         dbwRep.open();
         std::string seqsDbSeq = par.db3 + "_seq" + suffixes[prefix];
         std::string seqsDbSeqIdx = par.db3 + "_seq" + suffixes[prefix] + ".index";
         DBWriter dbwClu(seqsDbSeq.c_str(), seqsDbSeqIdx.c_str(), static_cast<unsigned int>(par.threads), par.compressed,
-                        reader.getDbtype());
+                        reader.getDecodedDbtype());
         dbwClu.open();
         Debug::Progress progress(clusterReader.getSize());
     #pragma omp parallel
