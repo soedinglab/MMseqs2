@@ -24,8 +24,9 @@ typedef DBReader<DBKeyType> Reader;
 
 // Writes entries of numeric residue codes the way makepaddedseqdb does:
 // pad to 4 bytes with code 20, no newline, index length = residues + 2.
-static void writeGpuDb(const std::string &name, const std::vector<std::string> &codes) {
-    const int dbtype = Reader::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS, Parameters::DBTYPE_EXTENDED_GPU);
+static void writeGpuDb(const std::string &name, const std::vector<std::string> &codes,
+                       int baseType = Parameters::DBTYPE_AMINO_ACIDS, uint16_t extended = Parameters::DBTYPE_EXTENDED_GPU) {
+    const int dbtype = Reader::setExtendedDbtype(baseType, extended);
     DBWriter writer(name.c_str(), (name + ".index").c_str(), 1, Parameters::WRITER_ASCII_MODE, dbtype);
     writer.open();
     for (size_t i = 0; i < codes.size(); i++) {
@@ -88,6 +89,28 @@ static void checkDecodedDbtype(const std::string &dir) {
     }
 }
 
+static std::string withMasked(const std::string &codes) {
+    std::string out = codes;
+    for (size_t i = 0; i < codes.size(); i++) {
+        out.push_back(static_cast<char>(codes[i] + 32));
+    }
+    return out;
+}
+
+static void checkDecode(const std::string &dir, const std::string &label, int baseType, uint16_t extended,
+                        const std::string &codes, const std::string &expected) {
+    const std::string name = dir + "/dec_" + label;
+    writeGpuDb(name, std::vector<std::string>(1, codes), baseType, extended);
+    Reader reader(name.c_str(), (name + ".index").c_str(), 1, Reader::USE_INDEX | Reader::USE_DATA);
+    reader.open(Reader::NOSORT);
+    check(reader.getSize() == 1, label + ": one entry");
+    if (reader.getSize() == 1) {
+        const std::string got(reader.getData(0, 0), reader.getEntryLen(0) - 1);
+        check(got == expected + "\n", label + ": decoded as '" + got + "'");
+    }
+    reader.close();
+}
+
 int main(int, const char**) {
     char tmpl[] = "/tmp/test_gpudbdecodeXXXXXX";
     const char* tmp = mkdtemp(tmpl);
@@ -105,6 +128,23 @@ int main(int, const char**) {
     writePlainDb(dir + "/plain", std::vector<std::string>(1, "MKV"));
     checkConcat(dir, "gpu", "plain", "gpu_plain");
     checkConcat(dir, "plain", "gpu", "plain_gpu");
+
+    // 3. decoding tables
+    const int nuc = Parameters::DBTYPE_NUCLEOTIDES;
+    const uint16_t gpuFlag = Parameters::DBTYPE_EXTENDED_GPU;
+    checkDecode(dir, "nuc_createdb", nuc, gpuFlag, withMasked(std::string("\x00\x01\x02\x03\x04", 5)), "ACTGNactgn");
+    checkDecode(dir, "nuc_padded", nuc, gpuFlag, withMasked(std::string("\x00\x01\x05\x10\x0b", 5)), "ACGTNacgtn");
+    checkDecode(dir, "nuc_iupac", nuc, gpuFlag, "\x0e\x13\x0f\x12\x08\x0a\x06\x11\x14", "RYSWKMHVX");
+    {
+        std::string all;
+        for (int i = 0; i <= 20; i++) {
+            all.push_back(static_cast<char>(i));
+        }
+        checkDecode(dir, "protein", Parameters::DBTYPE_AMINO_ACIDS, gpuFlag, withMasked(all),
+                    "ACDEFGHIKLMNPQRSTVWYXacdefghiklmnpqrstvwyx");
+    }
+    checkDecode(dir, "protein_aux", Parameters::DBTYPE_AMINO_ACIDS, gpuFlag | Parameters::DBTYPE_EXTENDED_AUX_SEQ,
+                "\x01\x64\xc8", "\x01\x64\xc8");
 
     const std::string cmd = "rm -rf '" + dir + "'";
     if (system(cmd.c_str()) != 0) {

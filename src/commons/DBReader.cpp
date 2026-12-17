@@ -378,11 +378,26 @@ template <typename T> char* DBReader<T>::getUnpadded(size_t id, int thrIdx) {
             'W', /* 18 */ 'Y', /* 19 */ 'X'  /* 20 */
     };
 
+    // Nucleotide databases share the dbtype across two encodings: createdb --gpu 1 (A C T G N = 0-4)
+    // and makepaddedseqdb (A=0, C=1, G=5, N=11, T=16, plus IUPAC codes). Codes 0 and 1 agree, so this
+    // table overrides only 2, 3 and 4 with the createdb --gpu 1 letters and keeps every other entry,
+    // so makepaddedseqdb files read as before. Its code 2 (D or B) now reads as T.
+    static const char NUC_CODE_TO_CHAR[21] = {
+            'A', /*  0 */ 'C', /*  1 */ 'T', /*  2 */
+            'G', /*  3 */ 'N', /*  4 */ 'G', /*  5 */
+            'H', /*  6 */ 'I', /*  7 */ 'K', /*  8 */
+            'L', /*  9 */ 'M', /* 10 */ 'N', /* 11 */
+            'P', /* 12 */ 'Q', /* 13 */ 'R', /* 14 */
+            'S', /* 15 */ 'T', /* 16 */ 'V', /* 17 */
+            'W', /* 18 */ 'Y', /* 19 */ 'X'  /* 20 */
+    };
+    const char *codeToChar = Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_NUCLEOTIDES) ? NUC_CODE_TO_CHAR : CODE_TO_CHAR;
+
     for(size_t i = 0; i < seqLen; i++){
         unsigned char code = static_cast<unsigned char>(data[i]);
         unsigned char baseCode = (code >= 32) ? code - 32 : code;
         // restore masked characters as lowercase with bit twiddling
-        compressedBuffers[thrIdx][i] = (code >= 32) ? (CODE_TO_CHAR[baseCode] | ' ') : CODE_TO_CHAR[baseCode];
+        compressedBuffers[thrIdx][i] = (code >= 32) ? (codeToChar[baseCode] | ' ') : codeToChar[baseCode];
     }
     compressedBuffers[thrIdx][seqLen + 0] = '\n';
     compressedBuffers[thrIdx][seqLen + 1] = '\0';
