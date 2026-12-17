@@ -1086,8 +1086,8 @@ std::vector<Command> baseCommands = {
                 "mmseqs em-abundance queryDB targetDB emDB filtered-emDB abundance.tsv\n"
                 "# genome = the first '|'-separated field of the target identifier\n"
                 "mmseqs em queryDB targetDB alignmentDB emDB --ref-group 1 --target-groups 'field:|:1'\n"
-                "# remove targets with breadth ratio < 0.5 before the EM\n"
-                "mmseqs em queryDB targetDB alignmentDB emDB --filter-breadth 0.5\n",
+                "# turn off the target (group) filter (default 0.5 / 0.5)\n"
+                "mmseqs em queryDB targetDB alignmentDB emDB --filter-top-ratio 0 --filter-breadth-ratio 0\n",
                 "Yaeji Kim <yeahedge01@snu.ac.kr>",
                 "<i:queryDB> <i:targetDB> <i:alignmentDB> <o:newDB>",
                 CITATION_MMSEQS2, {{"queryDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },

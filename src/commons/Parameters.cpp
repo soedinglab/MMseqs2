@@ -309,7 +309,7 @@ Parameters::Parameters():
         PARAM_UNPACK_SUFFIX(PARAM_UNPACK_SUFFIX_ID, "--unpack-suffix", "Unpack suffix", "File suffix for unpacked files.\nAdd .gz suffix to write compressed files.", typeid(std::string), (void *) &unpackSuffix, "^.*$"),
         PARAM_UNPACK_NAME_MODE(PARAM_UNPACK_NAME_MODE_ID, "--unpack-name-mode", "Unpack name mode", "Name unpacked files by 0: DB key, 1: accession (through .lookup)", typeid(int), (void *) &unpackNameMode, "^[0-1]{1}$"),
         // EM: em & em-abundance (lambda..tol, ref-group, target-groups, mate-pair: em only; taxonomy and drop: em-abundance only)
-        PARAM_RECLASSIFY_LAMBDA(PARAM_RECLASSIFY_LAMBDA_ID, "--lambda", "Bit score scale", "Inverse temperature of the bit-score term: a hit scoring d bits below the best hit of its read is weighted exp(-lambda*d). Larger values trust the best hit more; scale it to the score unit", typeid(double), (void *) &reclassifyLambda, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
+        PARAM_RECLASSIFY_LAMBDA(PARAM_RECLASSIFY_LAMBDA_ID, "--lambda", "Bit score scale", "A hit scoring d bits below the best hit of its read is weighted exp(-lambda*d). 0.69 (ln 2) reads bit scores as log2 odds; use larger values (1-3) to tell close relatives apart", typeid(double), (void *) &reclassifyLambda, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
         PARAM_RECLASSIFY_PRIOR_MASS(PARAM_RECLASSIFY_PRIOR_MASS_ID, "--prior-mass", "Uniform prior mass", "Uniform Dirichlet pseudo-count added to every target in the abundance update, as a fraction phi of the read mass (0 disables the prior, giving plain EM)", typeid(double), (void *) &reclassifyPriorMass, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
         PARAM_RECLASSIFY_MAX_ITER(PARAM_RECLASSIFY_MAX_ITER_ID, "--max-iter", "EM max iterations", "Maximum number of SQUAREM iterations for reclassification", typeid(int), (void *) &reclassifyMaxIterations, "^[1-9]{1}[0-9]*$"),
         PARAM_RECLASSIFY_TOL(PARAM_RECLASSIFY_TOL_ID, "--tol", "EM tolerance", "Convergence tolerance for reclassification", typeid(double), (void *) &reclassifyTolerance, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
@@ -318,7 +318,8 @@ Parameters::Parameters():
         PARAM_EM_REF_GROUP(PARAM_EM_REF_GROUP_ID, "--ref-group", "Group targets by genome", "0: one abundance per target. 1: one abundance per group (--target-groups); em-abundance reports one row per group", typeid(int), (void *) &emRefGroup, "^[0-1]{1}$"),
         PARAM_EM_TARGET_GROUPS(PARAM_EM_TARGET_GROUPS_ID, "--target-groups", "Target groups", "With --ref-group 1, how targets are grouped. 'source': one group per createdb input file; FASTA directory or list of FASTA paths: one group per file; 'field:SEP:N': first N SEP-separated fields of the target name (e.g. field:|:1); 'taxid': taxon in targetDB_mapping; otherwise a TSV target -> group. Ungrouped targets stay alone", typeid(std::string), (void *) &emTargetGroups, "^.*$"),
         PARAM_EM_MATE_PAIR(PARAM_EM_MATE_PAIR_ID, "--mate-pair", "Paired-end reads", "1: reads whose .lookup names are equal after removing a trailing /1 or /2 are the two mates of one fragment and are assigned jointly (createdb R1.fq R2.fq queryDB, or interleaved reads); 0: every read on its own", typeid(int), (void *) &emMatePair, "^[0-1]{1}$"),
-        PARAM_EM_FILTER_BREADTH(PARAM_EM_FILTER_BREADTH_ID, "--filter-breadth", "Min. breadth ratio", "Before the EM, remove targets whose breadth ratio (covered length / L(1-exp(-n*a/L)); n hits, mean length a, target length L) is below this value. 0: off", typeid(float), (void *) &emFilterBreadth, "^0(\\.[0-9]+)?|^1(\\.0+)?$"),
+        PARAM_EM_FILTER_TOP_RATIO(PARAM_EM_FILTER_TOP_RATIO_ID, "--filter-top-ratio", "Min. top ratio", "After the EM, remove targets (groups) whose top-ranked fragments / posterior mass is below this, then refit. 0: off", typeid(double), (void *) &emFilterTopRatio, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
+        PARAM_EM_FILTER_BREADTH_RATIO(PARAM_EM_FILTER_BREADTH_RATIO_ID, "--filter-breadth-ratio", "Min. breadth ratio", "After the EM, remove targets (groups) whose covered breadth / breadth expected at random is below this, then refit. 0: off", typeid(double), (void *) &emFilterBreadthRatio, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
         // for modules that should handle -h themselves
         PARAM_HELP(PARAM_HELP_ID, "-h", "Help", "Help", typeid(bool), (void *) &help, "", MMseqsParameter::COMMAND_HIDDEN),
         PARAM_HELP_LONG(PARAM_HELP_LONG_ID, "--help", "Help", "Help", typeid(bool), (void *) &help, "", MMseqsParameter::COMMAND_HIDDEN)
@@ -350,7 +351,8 @@ Parameters::Parameters():
     reclassify.push_back(&PARAM_EM_REF_GROUP);
     reclassify.push_back(&PARAM_EM_TARGET_GROUPS);
     reclassify.push_back(&PARAM_EM_MATE_PAIR);
-    reclassify.push_back(&PARAM_EM_FILTER_BREADTH);
+    reclassify.push_back(&PARAM_EM_FILTER_TOP_RATIO);
+    reclassify.push_back(&PARAM_EM_FILTER_BREADTH_RATIO);
     reclassify.push_back(&PARAM_RECLASSIFY_LAMBDA);
     reclassify.push_back(&PARAM_RECLASSIFY_PRIOR_MASS);
     reclassify.push_back(&PARAM_RECLASSIFY_MAX_ITER);
@@ -2673,7 +2675,7 @@ void Parameters::setDefaults() {
     unpackNameMode = Parameters::UNPACK_NAME_ACCESSION;
 
     // em
-    reclassifyLambda = 0.1;
+    reclassifyLambda = 0.69;
     reclassifyPriorMass = 0.01;
     reclassifyMaxIterations = 100;
     reclassifyTolerance = 1e-5;
@@ -2681,11 +2683,12 @@ void Parameters::setDefaults() {
     reclassifyTaxonomy = 0;
     abundanceLcaThreshold = 0.7;
 
-    // em --ref-group / --target-groups / --mate-pair
+    // em --ref-group / --target-groups / --mate-pair / group filter
     emRefGroup = 0;
     emTargetGroups = "source";
     emMatePair = 0;
-    emFilterBreadth = 0.0f;
+    emFilterTopRatio = 0.5;
+    emFilterBreadthRatio = 0.5;
 
     lcaRanks = "";
     showTaxLineage = 0;

@@ -736,7 +736,8 @@ public:
     int emRefGroup;
     std::string emTargetGroups;
     int emMatePair;
-    float emFilterBreadth;
+    double emFilterTopRatio;
+    double emFilterBreadthRatio;
 
     // for modules that should handle -h themselves
     bool help;
@@ -1106,7 +1107,8 @@ public:
     PARAMETER(PARAM_EM_REF_GROUP)
     PARAMETER(PARAM_EM_TARGET_GROUPS)
     PARAMETER(PARAM_EM_MATE_PAIR)
-    PARAMETER(PARAM_EM_FILTER_BREADTH)
+    PARAMETER(PARAM_EM_FILTER_TOP_RATIO)
+    PARAMETER(PARAM_EM_FILTER_BREADTH_RATIO)
 
     // for modules that should handle -h themselves
     PARAMETER(PARAM_HELP)

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -150,120 +151,6 @@ void loadHits(DBReader<unsigned int> &reader, Model &m, int threads) {
         m.hasBacktrace = m.hasBacktrace || sawBt[t];
         m.hasOrfPosition = m.hasOrfPosition || sawOrf[t];
     }
-}
-
-// --filter-breadth: before grouping and EM, every target is judged on its own hits.  breadth ratio = covered length /
-// expected covered length, the expected one being L (1 - exp(-n a / L)) for n alignments of mean length a on a target of
-// length L, i.e. what n randomly placed alignments would cover.  Hits to targets below minRatio are removed; reads left
-// without a hit leave the model (they are not written).
-void filterBreadth(Model &m, float minRatio, int threads) {
-    const size_t H = m.hitResult.size();
-    if (H == 0) {
-        return;
-    }
-    unsigned int maxKey = 0;
-    for (size_t h = 0; h < H; ++h) {
-        maxKey = std::max(maxKey, m.hitResult[h].dbKey);
-    }
-    const size_t K = static_cast<size_t>(maxKey) + 1;
-    std::vector<size_t> off(K + 1, 0);
-    for (size_t h = 0; h < H; ++h) {
-        off[m.hitResult[h].dbKey + 1]++;
-    }
-    for (size_t k = 0; k < K; ++k) {
-        off[k + 1] += off[k];
-    }
-    std::vector<size_t> hitsOf(H);
-    {
-        std::vector<size_t> fill(off.begin(), off.end() - 1);
-        for (size_t h = 0; h < H; ++h) {
-            hitsOf[fill[m.hitResult[h].dbKey]++] = h;
-        }
-    }
-    std::vector<char> keep(K, 1);
-    size_t targets = 0, dropped = 0;
-#pragma omp parallel num_threads(usableThreads(threads)) reduction(+:targets, dropped)
-    {
-        std::vector<std::pair<unsigned int, unsigned int> > iv;
-#pragma omp for schedule(dynamic, 64)
-        for (size_t k = 0; k < K; ++k) {
-            if (off[k] == off[k + 1]) {
-                continue;
-            }
-            ++targets;
-            const unsigned int L = std::max(1u, m.hitResult[hitsOf[off[k]]].dbLen);
-            iv.clear();
-            double alnSum = 0.0;
-            for (size_t i = off[k]; i < off[k + 1]; ++i) {
-                const Matcher::result_t &r = m.hitResult[hitsOf[i]];
-                int lo = std::min(r.dbStartPos, r.dbEndPos), hi = std::max(r.dbStartPos, r.dbEndPos) + 1;   // 0-based, inclusive end
-                lo = std::max(lo, 0);
-                hi = std::min(hi, static_cast<int>(L));
-                if (hi <= lo) {
-                    continue;
-                }
-                iv.emplace_back(static_cast<unsigned int>(lo), static_cast<unsigned int>(hi));
-                alnSum += hi - lo;
-            }
-            double covered = 0.0;
-            if (!iv.empty()) {
-                std::sort(iv.begin(), iv.end());
-                unsigned int s = iv[0].first, e = iv[0].second;
-                for (size_t i = 1; i < iv.size(); ++i) {
-                    if (iv[i].first > e) {
-                        covered += e - s;
-                        s = iv[i].first;
-                        e = iv[i].second;
-                    } else {
-                        e = std::max(e, iv[i].second);
-                    }
-                }
-                covered += e - s;
-            }
-            const double n = static_cast<double>(iv.size());
-            const double expected = n > 0 ? L * (1.0 - std::exp(-alnSum / L)) : 0.0;    // n * a = alnSum
-            const double ratio = expected > 0.0 ? std::min(1.0, covered / expected) : 0.0;
-            if (ratio < minRatio) {
-                keep[k] = 0;
-                ++dropped;
-            }
-        }
-    }
-    std::vector<size_t>().swap(hitsOf);
-    std::vector<size_t>().swap(off);
-
-    // compact the hits and reads
-    const size_t Q = m.queryKey.size();
-    size_t w = 0, wq = 0;
-    std::vector<size_t> newOffset(1, 0);
-    newOffset.reserve(Q + 1);
-    for (size_t q = 0; q < Q; ++q) {
-        const size_t before = w;
-        for (size_t h = m.queryOffset[q]; h < m.queryOffset[q + 1]; ++h) {
-            if (!keep[m.hitResult[h].dbKey]) {
-                continue;
-            }
-            if (w != h) {
-                m.hitScore[w] = m.hitScore[h];
-                m.hitResult[w] = std::move(m.hitResult[h]);
-            }
-            ++w;
-        }
-        if (w > before) {
-            m.queryKey[wq++] = m.queryKey[q];
-            newOffset.push_back(w);
-        }
-    }
-    m.queryKey.resize(wq);
-    m.queryOffset.swap(newOffset);
-    m.hitScore.resize(w);
-    m.hitResult.resize(w);
-    m.hitGroup.resize(w);
-    m.hitPhi.resize(w);
-    m.hitPhiQG.resize(w);
-    Debug(Debug::INFO) << "Breadth filter (--filter-breadth " << minRatio << "): removed " << dropped << " of " << targets
-                       << " targets with hits, " << (H - w) << " of " << H << " hits; " << (Q - wq) << " of " << Q
-                       << " reads lost all hits.\n";
 }
 
 // hit -> group.  Genomes (genomeOfKey, --ref-group 1) come first with their summed length over the whole target DB;
@@ -552,8 +439,10 @@ void projectSimplex(std::vector<double> &x, const std::vector<char> &active) {
     }
 }
 
+// start: theta of the previous fit (refit after the group filter) when given, else every fragment split over its
+// candidates in proportion to phi
 void runEm(const Model &m, EmState &s, const std::vector<double> &invLen, double priorMass, int maxIter, double tol,
-           int threads) {
+           int threads, const std::vector<double> *start = NULL) {
     const size_t U = m.units(), G = m.groupCount();
     size_t activeGroups = 0;
     for (size_t g = 0; g < G; ++g) {
@@ -561,9 +450,15 @@ void runEm(const Model &m, EmState &s, const std::vector<double> &invLen, double
     }
     const double priorTerm = activeGroups > 0 ? std::max(0.0, priorMass) * static_cast<double>(U) / static_cast<double>(activeGroups) : 0.0;
 
-    // start: every fragment split over its candidates in proportion to phi
     std::vector<double> x0(G, 0.0);
-    for (size_t u = 0; u < U; ++u) {
+    double startSum = 0.0;
+    if (start != NULL) {
+        for (size_t g = 0; g < G; ++g) {
+            x0[g] = s.active[g] ? (*start)[g] : 0.0;
+            startSum += x0[g];
+        }
+    }
+    for (size_t u = 0; startSum <= 0.0 && u < U; ++u) {
         double den = 0.0;
         for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
             den += s.active[m.ugGroup[i]] ? m.ugPhi[i] : 0.0;
@@ -641,6 +536,186 @@ double fragmentGroupPosterior(const Model &m, const EmState &s, unsigned int q, 
     return 0.0;
 }
 
+// ------------------------------------------------------------------------------------------- group filter
+// --filter-top-ratio / --filter-breadth-ratio, as Metabuli's em species filter.  After the EM every active group g is
+// judged on
+//   top ratio     = fragments g tops (highest phi_ug theta_g / L_g among the active groups of the fragment; ties to the
+//                   smaller group) / read mass of g (sum of its fragment posteriors gamma_ug)
+//   breadth ratio = breadth / expected breadth.  g (length L, summed over its targets laid end to end) is cut into
+//                   B = min(L, 65535) bins.  Hit h of read q on g covers the bins of its target interval and is there
+//                   with probability w_h = gamma_ug phi_qh / phi_qg (the read's posterior on that hit):
+//                     breadth  = sum_bins [1 - prod_{hits covering the bin} (1 - w_h)] / B
+//                     expected = 1 - prod_hits (1 - w_h c_h / B)        (c_h bins covered by h, placed at random)
+//                   about 1 for hits spread over g whatever their number, low for hits piled on a few regions.
+// The groups failing a rule leave the EM, which is refitted from the current theta, until no group is removed.
+const double NO_BREADTH = -1.0;
+const uint64_t MAX_BREADTH_BINS = 65535;
+
+struct GroupStats {
+    std::vector<double> mass;
+    std::vector<double> top;
+    std::vector<double> ratio;     // NO_BREADTH: not evaluated
+};
+
+GroupStats groupStats(const Model &m, const EmState &s, const std::vector<double> &invLen,
+                      const std::vector<uint64_t> &keyOffset, bool needBreadth, int threads) {
+    const size_t U = m.units(), Q = m.queryKey.size(), G = m.groupCount();
+    const int nThreads = usableThreads(threads);
+    GroupStats st;
+    st.mass.assign(G, 0.0);
+    st.top.assign(G, 0.0);
+    st.ratio.assign(G, NO_BREADTH);
+    {
+        std::vector<std::vector<double> > pm(nThreads, std::vector<double>(G, 0.0)), pt(nThreads, std::vector<double>(G, 0.0));
+#pragma omp parallel num_threads(nThreads)
+        {
+            int t = 0;
+#ifdef OPENMP
+            t = omp_get_thread_num();
+#endif
+#pragma omp for schedule(static)
+            for (size_t u = 0; u < U; ++u) {
+                size_t best = SIZE_MAX;
+                double bestW = 0.0;
+                for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
+                    const unsigned int g = m.ugGroup[i];
+                    if (!s.active[g]) {
+                        continue;
+                    }
+                    pm[t][g] += s.gamma[i];
+                    const double w = m.ugPhi[i] * s.theta[g] * invLen[g];
+                    if (w > bestW) {          // candidates are sorted by group: a tie keeps the smaller group
+                        bestW = w;
+                        best = i;
+                    }
+                }
+                if (best != SIZE_MAX) {
+                    pt[t][m.ugGroup[best]] += 1.0;
+                }
+            }
+        }
+        for (int t = 0; t < nThreads; ++t) {
+            for (size_t g = 0; g < G; ++g) {
+                st.mass[g] += pm[t][g];
+                st.top[g] += pt[t][g];
+            }
+        }
+    }
+    if (!needBreadth) {
+        return st;
+    }
+    std::vector<uint64_t> bins(G, 0), binOffset(G + 1, 0);
+    for (size_t g = 0; g < G; ++g) {
+        const uint64_t L = static_cast<uint64_t>(std::max(1.0, m.groupLength[g]));
+        bins[g] = s.active[g] && st.mass[g] > 0.0 ? std::min(L, MAX_BREADTH_BINS) : 0;
+        binOffset[g + 1] = binOffset[g] + bins[g];
+    }
+    std::vector<double> logUncovered(binOffset[G], 0.0);
+    std::vector<std::vector<double> > logExp(nThreads, std::vector<double>(G, 0.0));
+#pragma omp parallel num_threads(nThreads)
+    {
+        int t = 0;
+#ifdef OPENMP
+        t = omp_get_thread_num();
+#endif
+        std::vector<double> &le = logExp[t];
+#pragma omp for schedule(dynamic, 256)
+        for (size_t q = 0; q < Q; ++q) {
+            const unsigned int u = m.unitOfQuery[q];
+            const std::vector<unsigned int>::const_iterator gb = m.ugGroup.begin() + m.ugOffset[u],
+                                                            ge = m.ugGroup.begin() + m.ugOffset[u + 1];
+            for (size_t h = m.queryOffset[q]; h < m.queryOffset[q + 1]; ++h) {
+                const unsigned int g = m.hitGroup[h];
+                if (bins[g] == 0) {
+                    continue;
+                }
+                const std::vector<unsigned int>::const_iterator it = std::lower_bound(gb, ge, g);
+                if (it == ge || *it != g) {
+                    continue;                       // removed by the pair rule
+                }
+                const double gamma = s.gamma[m.ugOffset[u] + (it - gb)];
+                const double w = std::min(1.0, gamma * m.hitPhi[h] / m.hitPhiQG[h]);
+                if (w <= 0.0) {
+                    continue;
+                }
+                const Matcher::result_t &r = m.hitResult[h];
+                const double L = std::max(1.0, m.groupLength[g]);
+                const uint64_t off = r.dbKey < keyOffset.size() ? keyOffset[r.dbKey] : 0;
+                const double lo = std::min(L - 1.0, static_cast<double>(off + std::max(0, std::min(r.dbStartPos, r.dbEndPos))));
+                const double hi = std::min(L - 1.0, static_cast<double>(off + std::max(0, std::max(r.dbStartPos, r.dbEndPos))));
+                const uint64_t B = bins[g];
+                const uint64_t b0 = std::min(B - 1, static_cast<uint64_t>(lo * B / L));
+                const uint64_t b1 = std::min(B - 1, static_cast<uint64_t>(hi * B / L));
+                const double l1w = std::log1p(-w);       // -inf for a read certainly on this hit
+                for (uint64_t b = b0; b <= b1; ++b) {
+                    double &cell = logUncovered[binOffset[g] + b];
+#pragma omp atomic
+                    cell += l1w;
+                }
+                le[g] += std::log1p(-w * static_cast<double>(b1 - b0 + 1) / static_cast<double>(B));
+            }
+        }
+    }
+    for (size_t g = 0; g < G; ++g) {
+        if (bins[g] == 0) {
+            continue;
+        }
+        double covered = 0.0;
+        for (uint64_t b = binOffset[g]; b < binOffset[g + 1]; ++b) {
+            covered += 1.0 - std::exp(logUncovered[b]);
+        }
+        double logE = 0.0;
+        for (int t = 0; t < nThreads; ++t) {
+            logE += logExp[t][g];
+        }
+        const double expected = 1.0 - std::exp(logE);
+        if (expected > 0.0) {
+            st.ratio[g] = (covered / static_cast<double>(bins[g])) / expected;
+        }
+    }
+    return st;
+}
+
+// removes the failing groups and refits until none fails; returns the number removed
+size_t filterGroups(const Model &m, EmState &s, const std::vector<double> &invLen, const std::vector<uint64_t> &keyOffset,
+                    const Parameters &par) {
+    const size_t G = m.groupCount();
+    size_t removedTotal = 0;
+    Debug(Debug::INFO) << "Group filter: top reads / read mass >= " << par.emFilterTopRatio
+                       << ", breadth / expected breadth >= " << par.emFilterBreadthRatio << ", refitting after each round.\n";
+    for (int round = 1;; ++round) {
+        const GroupStats st = groupStats(m, s, invLen, keyOffset, par.emFilterBreadthRatio > 0.0, par.threads);
+        size_t removed = 0, byTop = 0, byBreadth = 0, left = 0;
+        double massRemoved = 0.0;
+        for (size_t g = 0; g < G; ++g) {
+            if (!s.active[g]) {
+                continue;
+            }
+            const double topRatio = st.mass[g] > 0.0 ? st.top[g] / st.mass[g] : 0.0;
+            const bool failTop = par.emFilterTopRatio > 0.0 && topRatio < par.emFilterTopRatio;
+            const bool failBreadth = par.emFilterBreadthRatio > 0.0 && st.ratio[g] != NO_BREADTH && st.ratio[g] < par.emFilterBreadthRatio;
+            if (failTop || failBreadth) {
+                s.active[g] = 0;
+                ++removed;
+                byTop += failTop;
+                byBreadth += failBreadth;
+                massRemoved += st.mass[g];
+            } else {
+                ++left;
+            }
+        }
+        removedTotal += removed;
+        Debug(Debug::INFO) << "  round " << round << ": " << removed << " groups removed (top ratio " << byTop
+                           << ", breadth ratio " << byBreadth << "; read mass " << massRemoved << "), " << left << " left.\n";
+        if (removed == 0) {
+            break;
+        }
+        const std::vector<double> theta = s.theta;
+        runEm(m, s, invLen, par.reclassifyPriorMass, par.reclassifyMaxIterations, par.reclassifyTolerance, par.threads, &theta);
+    }
+    return removedTotal;
+}
+
 } // namespace
 
 int emreclassify(int argc, const char **argv, const Command &command) {
@@ -651,6 +726,7 @@ int emreclassify(int argc, const char **argv, const Command &command) {
     // ---- genomes (--ref-group 1): groups and their lengths over the WHOLE target DB (hit or not)
     std::vector<unsigned int> genomeOfKey;
     std::vector<double> genomeLength;
+    std::vector<uint64_t> keyOffset;          // start of a target in its genome, the genome's targets end to end
     if (par.emRefGroup) {
         DBReader<unsigned int> tdb(par.db2.c_str(), par.db2Index.c_str(), 1, DBReader<unsigned int>::USE_INDEX);
         tdb.open(DBReader<unsigned int>::NOSORT);
@@ -660,9 +736,11 @@ int emreclassify(int argc, const char **argv, const Command &command) {
         }
         EMTargetGroups::Groups groups = EMTargetGroups::load(par.db2, par.emTargetGroups, maxKey);
         genomeLength.assign(groups.names.size(), 0.0);
+        keyOffset.assign(static_cast<size_t>(maxKey) + 1, 0);
         for (size_t i = 0; i < tdb.getSize(); ++i) {
             const unsigned int g = groups.groupOfKey[tdb.getDbKey(i)];
             if (g != NONE) {
+                keyOffset[tdb.getDbKey(i)] = static_cast<uint64_t>(genomeLength[g]);
                 genomeLength[g] += static_cast<double>(std::max<size_t>(1, tdb.getSeqLen(i)));
             }
         }
@@ -678,9 +756,6 @@ int emreclassify(int argc, const char **argv, const Command &command) {
                                   DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
     reader.open(DBReader<unsigned int>::LINEAR_ACCCESS);
     loadHits(reader, m, par.threads);
-    if (par.emFilterBreadth > 0.0f) {
-        filterBreadth(m, par.emFilterBreadth, par.threads);
-    }
     assignGroups(m, genomeOfKey, genomeLength, par.threads);
     std::vector<unsigned int>().swap(genomeOfKey);
     Debug(Debug::INFO) << "Loaded " << m.queryKey.size() << " reads with " << m.queryOffset.back() << " hits.\n";
@@ -700,6 +775,11 @@ int emreclassify(int argc, const char **argv, const Command &command) {
         s.active[m.ugGroup[i]] = 1;               // genomes without a candidate stay out of the EM
     }
     runEm(m, s, invLen, par.reclassifyPriorMass, par.reclassifyMaxIterations, par.reclassifyTolerance, par.threads);
+    if (par.emFilterTopRatio > 0.0 || par.emFilterBreadthRatio > 0.0) {
+        const size_t removed = filterGroups(m, s, invLen, keyOffset, par);
+        Debug(Debug::INFO) << "Group filter removed " << removed << " groups.\n";
+    }
+    std::vector<uint64_t>().swap(keyOffset);
 
     // ---- read-level posteriors and output
     std::vector<double> hitPost(m.queryOffset.back(), 0.0);
