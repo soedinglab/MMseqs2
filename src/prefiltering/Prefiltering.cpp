@@ -1138,15 +1138,13 @@ size_t Prefiltering::estimateMemoryConsumption(int split, size_t dbSize, size_t 
     size_t residueSize = (resSize / split * 7);
     // 21^7 * pointer size is needed for the index
     size_t indexTableSize = static_cast<size_t>(pow(alphabetSize, kmerSize)) * sizeof(size_t);
-    // memory needed for the threads
-    // This memory is an approx. for Countint32Array and QueryTemplateLocalFast
+    // memory needed for the threads (FastHighBitMatcher dense-query slabs + foundDiagonals + resList)
+    // Dense queries can expand active slabs well beyond the pooled steady-state cap before compaction,
+    // plus up to 2 * dbSizeSplit CounterResults for foundDiagonals and radix-sort double buffering.
     size_t threadSize = threads * (
-            (dbSizeSplit * 2 * sizeof(IndexEntryLocal)) // databaseHits in QueryMatcher
-            + (dbSizeSplit * 1.5 * sizeof(CounterResult)) // databaseHits in QueryMatcher
-            // 1.5 is a security factor
-            + (maxResListLen * sizeof(hit_t))
-            + (dbSizeSplit * 2 * sizeof(CounterResult) * 2) // BINS * binSize, (binSize = dbSize * 2 / BINS)
-              // 2 is a security factor the size can increase during run
+            std::max<size_t>((size_t)4 << 20, dbSizeSplit * 8 * sizeof(uint32_t)) // FastHighBitMatcher slabs (min 1 slab)
+            + (dbSizeSplit * 2 * sizeof(CounterResult))                           // foundDiagonals + radix-sort headroom
+            + (std::min(maxResListLen, dbSizeSplit) * sizeof(hit_t))
     );
     size_t dbReaderSize = dbSize * (sizeof(DBReader<DBKeyType>::Index) + sizeof(unsigned int)); // DB index size
 
