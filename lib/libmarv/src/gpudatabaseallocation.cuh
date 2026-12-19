@@ -27,10 +27,11 @@ struct GpuDatabaseAllocationBase{
 struct GpuDatabaseAllocation : public GpuDatabaseAllocationBase{
 
     GpuDatabaseAllocation() : GpuDatabaseAllocation(0,0) {}
-    GpuDatabaseAllocation(size_t numChars, size_t numSubjects){
+    // extraOffsets: additional offset entries beyond numSubjects+1 (see GpuDatabase::assignBatchesToGpuMem)
+    GpuDatabaseAllocation(size_t numChars, size_t numSubjects, size_t extraOffsets = 0){
         d_fulldb_chardata.resize(getSequenceCharsAllocationSize(numChars));
         d_fulldb_lengthdata.resize(numSubjects);
-        d_fulldb_offsetdata.resize(numSubjects+1);
+        d_fulldb_offsetdata.resize(numSubjects+1+extraOffsets);
     }
 
     const char* getCharData() const override{
