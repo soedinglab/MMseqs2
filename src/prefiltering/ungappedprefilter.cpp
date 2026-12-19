@@ -22,7 +22,10 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
+#include <memory>
 #include <thread>
 
 #ifdef OPENMP
@@ -69,7 +72,536 @@ void intHandlerClient(int) {
     keepRunningClient = 0;
 }
 
-void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAux,
+static bool buildReduced11LutFromSubMat(const BaseMatrix *subMat, uint8_t outLut[20]) {
+    if (subMat == nullptr || subMat->alphabetSize != 21 || subMat->num2aa == nullptr) {
+        return false;
+    }
+    for (int aaIdx = 0; aaIdx < 20; ++aaIdx) {
+        const unsigned char aa = static_cast<unsigned char>(std::toupper(static_cast<unsigned char>(subMat->num2aa[aaIdx])));
+        switch (aa) {
+            case 'K': case 'R': case 'E': case 'D': case 'Q': case 'N': outLut[aaIdx] = 0; break;
+            case 'C': outLut[aaIdx] = 1; break;
+            case 'G': outLut[aaIdx] = 2; break;
+            case 'H': outLut[aaIdx] = 3; break;
+            case 'I': case 'L': case 'V': outLut[aaIdx] = 4; break;
+            case 'M': outLut[aaIdx] = 5; break;
+            case 'F': outLut[aaIdx] = 6; break;
+            case 'Y': outLut[aaIdx] = 7; break;
+            case 'W': outLut[aaIdx] = 8; break;
+            case 'P': outLut[aaIdx] = 9; break;
+            case 'S': case 'T': case 'A': outLut[aaIdx] = 10; break;
+            default: return false;
+        }
+    }
+    return true;
+}
+
+static bool shouldUseSeededGpuSearch(size_t numQueries, size_t targetDataBytes) {
+    const char *envOverride = std::getenv("MMSEQS_GPU_SEEDED");
+    if (envOverride != nullptr) {
+        if (envOverride[0] == '0') {
+            return false;
+        }
+        if (envOverride[0] == '1') {
+            return true;
+        }
+    }
+    if (numQueries < 64 || targetDataBytes == 0) {
+        return false;
+    }
+    return targetDataBytes >= (256ull << 20) || targetDataBytes >= ((64ull << 30) / numQueries);
+}
+
+static int computeExactSelfUngappedScore(const unsigned char *querySeq, const int8_t *queryBias,
+                                         int queryLen, const int8_t subMat21x21[441]) {
+    int currentScore = 0;
+    int bestScore = 0;
+    for (int pos = 0; pos < queryLen; ++pos) {
+        const int aa = (querySeq[pos] < 20u) ? static_cast<int>(querySeq[pos]) : 20;
+        const int subScore = static_cast<int>(subMat21x21[aa * 21 + aa])
+                           + (queryBias != nullptr ? static_cast<int>(queryBias[pos]) : 0);
+        currentScore += subScore;
+        if (currentScore < 0) {
+            currentScore = 0;
+        } else if (currentScore > bestScore) {
+            bestScore = currentScore;
+        }
+    }
+    return bestScore;
+}
+
+static bool passesTaxonomyFilter(QueryMatcherTaxonomyHook *taxonomyHook, DBKeyType targetKey) {
+    if (taxonomyHook == nullptr) {
+        return true;
+    }
+    const TaxID currTax = taxonomyHook->taxonomyMapping->lookup(targetKey);
+    return taxonomyHook->expression[0]->isAncestor(currTax);
+}
+
+static void writeGpuPrefilterResults(Parameters &par, DBReader<DBKeyType> *tdbr, bool sameDB,
+                                     DBWriter &resultWriter, EvalueComputation *evaluer,
+                                     QueryMatcherTaxonomyHook *taxonomyHook,
+                                     DBKeyType queryKey, int queryLen,
+                                     const Marv::Result *results, size_t resultCount,
+                                     bool forceSelfHit, int selfHitScore,
+                                     std::vector<hit_t> &shortResults,
+                                     std::vector<Matcher::result_t> &resultsAln,
+                                     std::string &resultBuffer, char *lineBuffer) {
+    bool sawSelfHit = false;
+    for (size_t i = 0; i < resultCount; ++i) {
+        const DBKeyType targetKey = tdbr->getDbKey(results[i].id);
+        const int score = results[i].score;
+        if (!passesTaxonomyFilter(taxonomyHook, targetKey)) {
+            continue;
+        }
+        const bool hasDiagScore = (score > par.minDiagScoreThr);
+        const bool isIdentity = (queryKey == targetKey && (par.includeIdentity || sameDB));
+        if (isIdentity) {
+            sawSelfHit = true;
+        }
+        if (isIdentity || hasDiagScore) {
+            if (par.prefMode == Parameters::PREF_MODE_UNGAPPED_AND_GAPPED) {
+                Matcher::result_t alignmentResult;
+                alignmentResult.dbKey = targetKey;
+                alignmentResult.eval = evaluer->computeEvalue(score, queryLen);
+                alignmentResult.dbEndPos = results[i].dbEndPos;
+                alignmentResult.dbLen = tdbr->getSeqLen(results[i].id);
+                alignmentResult.qEndPos = results[i].qEndPos;
+                alignmentResult.qLen = queryLen;
+                const unsigned int queryAlnLen = static_cast<unsigned int>(std::max(alignmentResult.qEndPos, 1));
+                const unsigned int targetAlnLen = static_cast<unsigned int>(std::max(alignmentResult.dbEndPos, 1));
+                alignmentResult.seqId = Matcher::estimateSeqIdByScorePerCol(score, queryAlnLen, targetAlnLen);
+                alignmentResult.qcov = (alignmentResult.qEndPos >= 0 && alignmentResult.qLen > 0)
+                    ? SmithWaterman::computeCov(0, static_cast<unsigned int>(alignmentResult.qEndPos), alignmentResult.qLen)
+                    : 0.0f;
+                alignmentResult.dbcov = (alignmentResult.dbEndPos >= 0 && alignmentResult.dbLen > 0)
+                    ? SmithWaterman::computeCov(0, static_cast<unsigned int>(alignmentResult.dbEndPos), alignmentResult.dbLen)
+                    : 0.0f;
+                alignmentResult.score = evaluer->computeBitScore(score);
+                if (Alignment::checkCriteria(alignmentResult, isIdentity, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr)) {
+                    resultsAln.emplace_back(alignmentResult);
+                }
+            } else {
+                hit_t hit;
+                hit.seqId = targetKey;
+                hit.prefScore = score;
+                hit.diagonal = 0;
+                shortResults.emplace_back(hit);
+            }
+        }
+    }
+
+    if (forceSelfHit && !sawSelfHit && par.prefMode != Parameters::PREF_MODE_UNGAPPED_AND_GAPPED) {
+        const size_t selfTargetId = tdbr->getId(queryKey);
+        if (selfTargetId != DB_ENTRY_NOT_FOUND && passesTaxonomyFilter(taxonomyHook, queryKey)) {
+            hit_t hit;
+            hit.seqId = queryKey;
+            hit.prefScore = selfHitScore;
+            hit.diagonal = 0;
+            shortResults.emplace_back(hit);
+        }
+    }
+
+    if (par.prefMode == Parameters::PREF_MODE_UNGAPPED_AND_GAPPED) {
+        std::sort(resultsAln.begin(), resultsAln.end(), Matcher::compareHits);
+        const size_t maxSeqs = std::min(par.maxResListLen, resultsAln.size());
+        for (size_t i = 0; i < maxSeqs; ++i) {
+            const size_t len = Matcher::resultToBuffer(lineBuffer, resultsAln[i], false);
+            resultBuffer.append(lineBuffer, len);
+        }
+    } else {
+        std::sort(shortResults.begin(), shortResults.end(), hit_t::compareHitsByScoreAndId);
+        const size_t maxSeqs = std::min(par.maxResListLen, shortResults.size());
+        for (size_t i = 0; i < maxSeqs; ++i) {
+            const size_t len = QueryMatcher::prefilterHitToBuffer(lineBuffer, shortResults[i]);
+            resultBuffer.append(lineBuffer, len);
+        }
+    }
+
+    resultWriter.writeData(resultBuffer.c_str(), resultBuffer.length(), queryKey, 0);
+    resultBuffer.clear();
+    shortResults.clear();
+    resultsAln.clear();
+}
+
+static void runSeededFilterOnGpu(Parameters &par, BaseMatrix *subMat, const int8_t *tinySubMat,
+                                 DBReader<DBKeyType> *qdbr, DBReader<DBKeyType> *tdbr,
+                                 const size_t *offsetData, const int32_t *lengthData,
+                                 bool sameDB, bool gapped, size_t topN,
+                                 const uint8_t aaToReduced11Lut[20],
+                                 DBWriter &resultWriter, EvalueComputation *evaluer,
+                                 QueryMatcherTaxonomyHook *taxonomyHook,
+                                 Debug::Progress &progress) {
+    int8_t subMat21x21[441];
+    for (int targetAA = 0; targetAA < 21; ++targetAA) {
+        for (int queryAA = 0; queryAA < 21; ++queryAA) {
+            const short rawVal = subMat->subMatrix[targetAA][queryAA];
+            subMat21x21[targetAA * 21 + queryAA] = static_cast<int8_t>(std::max<short>(-128, std::min<short>(127, rawVal)));
+        }
+    }
+
+    Marv::SeededSearchConfig seededConfig;
+    seededConfig.minScore = par.minDiagScoreThr;
+    seededConfig.topN = static_cast<int>(topN);
+    seededConfig.xDrop = 28;
+    seededConfig.maxBucketCap = 4096;
+    memcpy(seededConfig.aaToReduced11, aaToReduced11Lut, 20);
+
+    const size_t numQueriesTotal = qdbr->getSize();
+    const size_t numTargets = tdbr->getSize();
+    const char *targetData = tdbr->getDataForFile(0);
+    const size_t targetDataBytes = tdbr->getDataSizeForFile(0);
+    const int querySeqType = qdbr->getDbtype();
+    const bool keepIdentity = (par.includeIdentity || sameDB);
+
+    Debug(Debug::INFO) << "Using multi-GPU spaced-seed ungapped prefilter (" << numQueriesTotal
+                       << " queries vs " << numTargets << " targets)\n";
+
+    std::vector<hit_t> shortResults;
+    std::vector<Matcher::result_t> resultsAln;
+    std::string resultBuffer;
+    resultBuffer.reserve(262144);
+    char lineBuffer[1024 + 32768];
+
+    // Process queries in large host super-chunks (up to 2M queries / 600M residues) to keep host RAM bounded.
+    const size_t maxSuperChunkQueries = 2000000ull;
+    const size_t maxSuperChunkChars = 600000000ull;
+    const int workerThreads = std::max(1, par.threads);
+
+    // Flat bounded streaming buffers + reusable per-thread SIMD Smith-Waterman workspaces for gapped rescoring.
+    struct GappedRescoreWorker {
+        Sequence localQuerySeq;
+        SmithWaterman aligner;
+        std::vector<unsigned char> clampedTargetSeq;
+        std::string emptyBacktrace;
+
+        GappedRescoreWorker(size_t initialCapacity, BaseMatrix *matrix, bool compBias, float compBiasScale)
+            : localQuerySeq(initialCapacity, Parameters::DBTYPE_AMINO_ACIDS, matrix, 0, false, compBias),
+              aligner(initialCapacity, matrix->alphabetSize, compBias, compBiasScale, nullptr) {
+            clampedTargetSeq.reserve(initialCapacity);
+        }
+    };
+
+    const size_t maxCandidatesPerQuery = gapped ? (topN + (keepIdentity ? 1 : 0)) : 0;
+    const size_t rescoreBytesPerQuery = std::max<size_t>(
+        1ull, maxCandidatesPerQuery * (sizeof(uint32_t) + sizeof(Marv::Result))
+    );
+    const size_t rescoreMiniBatchQueries = gapped
+        ? std::max<size_t>(1ull, std::min<size_t>(16384ull, (64ull << 20) / rescoreBytesPerQuery))
+        : 0;
+    const size_t rescoreFlatStride = std::max<size_t>(1ull, maxCandidatesPerQuery);
+    std::vector<uint32_t> pendingCandidateIds;
+    std::vector<size_t> pendingCandidateCounts;
+    std::vector<size_t> pendingLocalQueryIndices;
+    std::vector<Marv::Result> miniBatchResults;
+    std::vector<size_t> miniBatchResultCounts;
+    std::vector<std::unique_ptr<GappedRescoreWorker>> rescoreWorkers;
+    if (gapped) {
+        pendingCandidateIds.assign(rescoreMiniBatchQueries * rescoreFlatStride, 0);
+        pendingCandidateCounts.assign(rescoreMiniBatchQueries, 0);
+        pendingLocalQueryIndices.assign(rescoreMiniBatchQueries, 0);
+        miniBatchResults.assign(rescoreMiniBatchQueries * rescoreFlatStride, Marv::Result(0, 0, -1, -1));
+        miniBatchResultCounts.assign(rescoreMiniBatchQueries, 0);
+        rescoreWorkers.resize(static_cast<size_t>(workerThreads));
+    }
+    const uint8_t gapOpenPenalty = static_cast<uint8_t>(
+        std::max(0, std::min(255, par.gapOpen.values.aminoacid()))
+    );
+    const uint8_t gapExtendPenalty = static_cast<uint8_t>(
+        std::max(0, std::min(255, par.gapExtend.values.aminoacid()))
+    );
+
+    std::vector<unsigned char> packedQuerySeqs;
+    std::vector<int8_t> packedQueryBiases;
+    std::vector<size_t> querySlotOffsets;
+    std::vector<size_t> querySlotCapacities;
+    std::vector<const unsigned char *> querySeqPtrs;
+    std::vector<const int8_t *> queryBiasPtrs;
+    std::vector<int> queryLengths;
+    std::vector<DBKeyType> queryKeys;
+
+    size_t superChunkBegin = 0;
+    while (superChunkBegin < numQueriesTotal) {
+        size_t superChunkEnd = superChunkBegin;
+        size_t totalSlotBytes = 0;
+        size_t maxQueryLenInSuperChunk = 0;
+        while (superChunkEnd < numQueriesTotal && (superChunkEnd - superChunkBegin) < maxSuperChunkQueries) {
+            // Allocate full raw sequence length because Sequence::mapSequence grows dynamically and never truncates to maxSeqLen.
+            const size_t slotLen = static_cast<size_t>(qdbr->getSeqLen(superChunkEnd));
+            if (superChunkEnd > superChunkBegin && totalSlotBytes + slotLen > maxSuperChunkChars) {
+                break;
+            }
+            totalSlotBytes += slotLen;
+            maxQueryLenInSuperChunk = std::max(maxQueryLenInSuperChunk, slotLen);
+            ++superChunkEnd;
+        }
+
+        const size_t superChunkQueryCount = superChunkEnd - superChunkBegin;
+        querySlotOffsets.resize(superChunkQueryCount);
+        querySlotCapacities.resize(superChunkQueryCount);
+        queryKeys.resize(superChunkQueryCount);
+        queryLengths.resize(superChunkQueryCount);
+        querySeqPtrs.resize(superChunkQueryCount);
+        if (par.compBiasCorrection) {
+            queryBiasPtrs.resize(superChunkQueryCount);
+        }
+
+        size_t runningOffset = 0;
+        for (size_t i = 0; i < superChunkQueryCount; ++i) {
+            const size_t queryIdx = superChunkBegin + i;
+            const size_t slotLen = static_cast<size_t>(qdbr->getSeqLen(queryIdx));
+            querySlotOffsets[i] = runningOffset;
+            querySlotCapacities[i] = slotLen;
+            queryKeys[i] = qdbr->getDbKey(queryIdx);
+            runningOffset += slotLen;
+        }
+
+        packedQuerySeqs.resize(std::max<size_t>(1, totalSlotBytes));
+        if (par.compBiasCorrection) {
+            packedQueryBiases.resize(std::max<size_t>(1, totalSlotBytes));
+        }
+
+#ifdef OPENMP
+#pragma omp parallel num_threads(workerThreads)
+#endif
+        {
+            unsigned int threadIdx = 0;
+#ifdef OPENMP
+            threadIdx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+            Sequence localSeq(par.maxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
+            std::vector<float> localCompBias;
+            if (par.compBiasCorrection) {
+                localCompBias.resize(static_cast<size_t>(par.maxSeqLen) + 1, 0.0f);
+            }
+
+#ifdef OPENMP
+#pragma omp for schedule(dynamic, 256)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(superChunkQueryCount); ++i) {
+                const size_t localIdx = static_cast<size_t>(i);
+                const size_t queryIdx = superChunkBegin + localIdx;
+                const DBKeyType queryKey = queryKeys[localIdx];
+                char *queryData = qdbr->getData(queryIdx, threadIdx);
+                const unsigned int rawQueryLen = qdbr->getSeqLen(queryIdx);
+                localSeq.mapSequence(queryIdx, queryKey, queryData, rawQueryLen);
+
+                const size_t slotCapacity = querySlotCapacities[localIdx];
+                const int mappedLen = static_cast<int>(
+                    std::min<size_t>(static_cast<size_t>(std::max(0, localSeq.L)), slotCapacity)
+                );
+                const size_t offset = querySlotOffsets[localIdx];
+                queryLengths[localIdx] = mappedLen;
+                querySeqPtrs[localIdx] = packedQuerySeqs.data() + offset;
+
+                if (mappedLen > 0) {
+                    memcpy(packedQuerySeqs.data() + offset, localSeq.numSequence, static_cast<size_t>(mappedLen));
+                    if (par.compBiasCorrection) {
+                        if (static_cast<size_t>(mappedLen) >= localCompBias.size()) {
+                            localCompBias.resize(static_cast<size_t>(mappedLen) + 1, 0.0f);
+                        }
+                        SubstitutionMatrix::calcLocalAaBiasCorrection(
+                            subMat, localSeq.numSequence, mappedLen, localCompBias.data(), par.compBiasCorrectionScale
+                        );
+                        int8_t *dstBias = packedQueryBiases.data() + offset;
+                        for (int pos = 0; pos < mappedLen; ++pos) {
+                            const float rawBias = localCompBias[pos];
+                            const short rounded = static_cast<short>((rawBias < 0.0f) ? (rawBias - 0.5f) : (rawBias + 0.5f));
+                            dstBias[pos] = static_cast<int8_t>(std::max<short>(-128, std::min<short>(127, rounded)));
+                        }
+                        queryBiasPtrs[localIdx] = dstBias;
+                    }
+                } else if (par.compBiasCorrection) {
+                    queryBiasPtrs[localIdx] = packedQueryBiases.data() + offset;
+                }
+            }
+        }
+
+        if (!gapped) {
+            Marv::search_seeded_ungapped(
+                targetData, offsetData, lengthData, numTargets, targetDataBytes,
+                superChunkQueryCount,
+                querySeqPtrs.data(),
+                par.compBiasCorrection ? queryBiasPtrs.data() : nullptr,
+                queryLengths.data(),
+                subMat21x21,
+                seededConfig,
+                [&](size_t localQueryIdx, const Marv::Result *results, size_t count) {
+                    const DBKeyType queryKey = queryKeys[localQueryIdx];
+                    const int queryLen = queryLengths[localQueryIdx];
+                    int selfScore = 0;
+                    if (keepIdentity) {
+                        selfScore = computeExactSelfUngappedScore(
+                            querySeqPtrs[localQueryIdx],
+                            par.compBiasCorrection ? queryBiasPtrs[localQueryIdx] : nullptr,
+                            queryLen,
+                            subMat21x21
+                        );
+                    }
+                    writeGpuPrefilterResults(
+                        par, tdbr, sameDB, resultWriter, evaluer, taxonomyHook,
+                        queryKey, queryLen, results, count, keepIdentity, selfScore,
+                        shortResults, resultsAln, resultBuffer, lineBuffer
+                    );
+                    progress.updateProgress();
+                }
+            );
+        } else {
+            // Stream seeded top-N candidates into bounded flat mini-batches (<= 64 MiB), rescore in parallel via SIMD Smith-Waterman,
+            // and emit in deterministic ascending query order without per-query heap allocations.
+            const size_t initialSwCapacity = std::min<size_t>(
+                static_cast<size_t>(par.maxSeqLen),
+                std::max<size_t>(256ull, maxQueryLenInSuperChunk)
+            );
+            size_t pendingBatchSize = 0;
+
+            auto flushRescoreMiniBatch = [&]() {
+                if (pendingBatchSize == 0) {
+                    return;
+                }
+
+#ifdef OPENMP
+#pragma omp parallel num_threads(workerThreads)
+#endif
+                {
+                    size_t threadIdx = 0;
+#ifdef OPENMP
+                    threadIdx = static_cast<size_t>(omp_get_thread_num());
+#endif
+                    if (!rescoreWorkers[threadIdx]) {
+                        rescoreWorkers[threadIdx].reset(
+                            new GappedRescoreWorker(initialSwCapacity, subMat, par.compBiasCorrection, par.compBiasCorrectionScale)
+                        );
+                    }
+                    GappedRescoreWorker &worker = *rescoreWorkers[threadIdx];
+
+#ifdef OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                    for (int64_t slot = 0; slot < static_cast<int64_t>(pendingBatchSize); ++slot) {
+                        const size_t slotIdx = static_cast<size_t>(slot);
+                        const size_t localQueryIdx = pendingLocalQueryIndices[slotIdx];
+                        const size_t candidateCount = pendingCandidateCounts[slotIdx];
+                        const int queryLen = queryLengths[localQueryIdx];
+                        if (candidateCount == 0 || queryLen <= 0 || maxCandidatesPerQuery == 0) {
+                            miniBatchResultCounts[slotIdx] = 0;
+                            continue;
+                        }
+
+                        worker.localQuerySeq.mapSequence(
+                            superChunkBegin + localQueryIdx,
+                            queryKeys[localQueryIdx],
+                            std::make_pair(querySeqPtrs[localQueryIdx], static_cast<unsigned int>(queryLen))
+                        );
+                        worker.aligner.ssw_init(&worker.localQuerySeq, tinySubMat, subMat);
+
+                        const uint32_t *candidateIds = pendingCandidateIds.data() + slotIdx * rescoreFlatStride;
+                        Marv::Result *outBegin = miniBatchResults.data() + slotIdx * rescoreFlatStride;
+                        size_t outCount = 0;
+
+                        for (size_t candidateIdx = 0; candidateIdx < candidateCount; ++candidateIdx) {
+                            const uint32_t targetId = candidateIds[candidateIdx];
+                            const size_t targetOffset = offsetData[targetId];
+                            const size_t rawTargetLen = static_cast<size_t>(std::max<int32_t>(0, lengthData[targetId]));
+                            const size_t maxAvailable = (targetOffset < targetDataBytes) ? (targetDataBytes - targetOffset) : 0;
+                            const int targetLen = static_cast<int>(std::min(rawTargetLen, maxAvailable));
+                            if (targetLen <= 0) {
+                                outBegin[outCount++] = Marv::Result(targetId, 0, -1, -1);
+                                continue;
+                            }
+
+                            worker.clampedTargetSeq.resize(static_cast<size_t>(targetLen));
+                            const unsigned char *rawTargetPtr = reinterpret_cast<const unsigned char *>(targetData + targetOffset);
+                            for (int pos = 0; pos < targetLen; ++pos) {
+                                const unsigned char aa = rawTargetPtr[pos];
+                                worker.clampedTargetSeq[static_cast<size_t>(pos)] = (aa < 20u) ? aa : static_cast<unsigned char>(20u);
+                            }
+
+                            const s_align res = worker.aligner.ssw_align(
+                                worker.clampedTargetSeq.data(),
+                                targetLen,
+                                worker.emptyBacktrace,
+                                gapOpenPenalty,
+                                gapExtendPenalty,
+                                Matcher::SCORE_ONLY,
+                                par.evalThr,
+                                evaluer,
+                                par.covMode,
+                                par.covThr,
+                                par.correlationScoreWeight,
+                                queryLen / 2
+                            );
+                            const int qEndPos = (res.dbEndPos1 >= 0) ? res.qEndPos1 : -1;
+                            outBegin[outCount++] = Marv::Result(
+                                targetId, static_cast<int>(res.score1), qEndPos, res.dbEndPos1
+                            );
+                        }
+                        miniBatchResultCounts[slotIdx] = outCount;
+                    }
+                }
+
+                for (size_t slotIdx = 0; slotIdx < pendingBatchSize; ++slotIdx) {
+                    const size_t localQueryIdx = pendingLocalQueryIndices[slotIdx];
+                    const Marv::Result *resultsPtr = miniBatchResults.data() + slotIdx * rescoreFlatStride;
+                    // Candidates were already taxonomy-filtered during collection; skip redundant lookups here.
+                    writeGpuPrefilterResults(
+                        par, tdbr, sameDB, resultWriter, evaluer, nullptr,
+                        queryKeys[localQueryIdx], queryLengths[localQueryIdx],
+                        resultsPtr, miniBatchResultCounts[slotIdx],
+                        false, 0,
+                        shortResults, resultsAln, resultBuffer, lineBuffer
+                    );
+                    progress.updateProgress();
+                }
+                pendingBatchSize = 0;
+            };
+
+            Marv::search_seeded_ungapped(
+                targetData, offsetData, lengthData, numTargets, targetDataBytes,
+                superChunkQueryCount,
+                querySeqPtrs.data(),
+                par.compBiasCorrection ? queryBiasPtrs.data() : nullptr,
+                queryLengths.data(),
+                subMat21x21,
+                seededConfig,
+                [&](size_t localQueryIdx, const Marv::Result *results, size_t count) {
+                    const size_t slotIdx = pendingBatchSize;
+                    pendingLocalQueryIndices[slotIdx] = localQueryIdx;
+                    uint32_t *dstCandidateIds = pendingCandidateIds.data() + slotIdx * rescoreFlatStride;
+                    size_t keptCandidates = 0;
+                    bool hasSelf = false;
+                    const DBKeyType queryKey = queryKeys[localQueryIdx];
+                    for (size_t hitIdx = 0; hitIdx < count && keptCandidates < topN; ++hitIdx) {
+                        const DBKeyType targetKey = tdbr->getDbKey(results[hitIdx].id);
+                        if (!passesTaxonomyFilter(taxonomyHook, targetKey)) {
+                            continue;
+                        }
+                        dstCandidateIds[keptCandidates++] = results[hitIdx].id;
+                        if (keepIdentity && targetKey == queryKey) {
+                            hasSelf = true;
+                        }
+                    }
+                    if (keepIdentity && !hasSelf && keptCandidates < maxCandidatesPerQuery) {
+                        const size_t selfTargetId = tdbr->getId(queryKey);
+                        if (selfTargetId != DB_ENTRY_NOT_FOUND && passesTaxonomyFilter(taxonomyHook, queryKey)) {
+                            dstCandidateIds[keptCandidates++] = static_cast<uint32_t>(selfTargetId);
+                        }
+                    }
+                    pendingCandidateCounts[slotIdx] = keptCandidates;
+                    ++pendingBatchSize;
+                    if (pendingBatchSize == rescoreMiniBatchQueries) {
+                        flushRescoreMiniBatch();
+                    }
+                }
+            );
+            flushRescoreMiniBatch();
+        }
+
+        superChunkBegin = superChunkEnd;
+    }
+}
+
+void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAux, const int8_t * tinySubMat,
                     DBReader<DBKeyType> * qdbr, DBReader<DBKeyType> * tdbr, DBReader<DBKeyType> * qAuxProfileDbr,
                     bool sameDB, DBWriter & resultWriter, EvalueComputation * evaluer,
                     QueryMatcherTaxonomyHook *taxonomyHook){
@@ -108,40 +640,10 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
     if (packedTarget && subMatAux != NULL && haveAuxQuery == false) {
         Debug(Debug::WARNING) << "GPU prefilter scores the primary alphabet only: the query DB has no aux channel\n";
     }
-    // a packed DB is searched in batches, so keep the per-query result list no larger than the DB
+    const bool serverMode = (par.gpuServer != 0);
+    // Keep per-query result list bounded by target DB size for local batched searches.
     const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Sequence::AUX_RESCORE_TOP_N)
-                                     : (packedTarget ? std::min(tdbr->getSize(), par.maxResListLen) : par.maxResListLen);
-    Sequence *seqAux = (qAuxProfileDbr != NULL)
-        ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
-        : NULL;
-    const unsigned char xPrimary = subMat->aa2num[static_cast<int>('X')];
-    const int maskThreshold = par.maskNrepeats + 1;
-    // packed DBs are searched in batches of queries, which is faster on large DBs
-    const size_t batchMax = (packedTarget && par.gpuServer == 0) ? 32 : 1;
-    std::vector<std::vector<int8_t> > batchProfile(batchMax), batchProfileAux(batchMax);
-    std::vector<int8_t*> batchPssm, batchPssmAux;
-    std::vector<int> batchLen;
-    std::vector<DBKeyType> batchKey;
-    std::vector<Marv::Result> batchResults(batchMax * topN, Marv::Result(0, 0, -1, -1));
-    std::vector<hit_t> shortResults;
-    std::vector<Matcher::result_t> resultsAln;
-
-    size_t profileBufferLength = par.maxSeqLen;
-    int8_t* profile = NULL;
-    if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE) == false) {
-        profile = (int8_t*)malloc(subMat->alphabetSize * profileBufferLength * sizeof(int8_t));
-    }
-
-    std::string resultBuffer;
-    resultBuffer.reserve(262144);
-    char buffer[1024+32768];
-
-    size_t compBufferSize = (par.maxSeqLen + 1) * sizeof(float);
-    float *compositionBias = NULL;
-    if (par.compBiasCorrection == true) {
-        compositionBias = (float*)malloc(compBufferSize);
-        memset(compositionBias, 0, compBufferSize);
-    }
+                                     : (serverMode ? par.maxResListLen : std::min(tdbr->getSize(), par.maxResListLen));
 
     std::string hash = "";
     if (par.gpuServer != 0) {
@@ -196,19 +698,24 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         }
     }
 
-    size_t* offsetData = NULL;
-    int32_t* lengthData = NULL;
+    size_t* offsetData = nullptr;
+    int32_t* lengthData = nullptr;
     std::vector<size_t> offsets;
     std::vector<int32_t> lengths;
-    GPUSharedMemory* layout = NULL;
+    GPUSharedMemory* layout = nullptr;
     if (hash.empty()) {
         offsets.reserve(tdbr->getSize() + 1);
         lengths.reserve(tdbr->getSize());
         for (size_t id = 0; id < tdbr->getSize(); id++) {
             offsets.emplace_back(tdbr->getIndex()[id].offset);
-            lengths.emplace_back(tdbr->getIndex()[id].length - 2);
+            const size_t entryLen = tdbr->getIndex()[id].length;
+            lengths.emplace_back(entryLen >= 2 ? static_cast<int32_t>(entryLen - 2) : 0);
         }
-        offsets.emplace_back(offsets.back() + lengths.back());
+        if (tdbr->getSize() > 0) {
+            offsets.emplace_back(offsets.back() + static_cast<size_t>(lengths.back()));
+        } else {
+            offsets.emplace_back(0);
+        }
         offsetData = offsets.data();
         lengthData = lengths.data();
     } else {
@@ -225,9 +732,72 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         }
     }
 
-    const bool serverMode = par.gpuServer;
+    const bool isProfileQuery = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
+    uint8_t aaToReduced11Lut[20];
+    const bool useSeededGpu = !serverMode
+        && !packedTarget
+        && !isProfileQuery
+        && tdbr->getSize() > 0
+        && qdbr->getSize() > 0
+        && Marv::supportsSeededSearch()
+        && buildReduced11LutFromSubMat(subMat, aaToReduced11Lut)
+        && shouldUseSeededGpuSearch(qdbr->getSize(), tdbr->getDataSizeForFile(0));
+
+    if (useSeededGpu) {
+        runSeededFilterOnGpu(
+            par, subMat, tinySubMat, qdbr, tdbr, offsetData, lengthData,
+            sameDB, gapped, topN, aaToReduced11Lut,
+            resultWriter, evaluer, taxonomyHook, progress
+        );
+        return;
+    }
+
+    if (!serverMode && tdbr->getSize() == 0) {
+        for (size_t id = 0; id < qdbr->getSize(); id++) {
+            resultWriter.writeData("", 0, qdbr->getDbKey(id), 0);
+            progress.updateProgress();
+        }
+        return;
+    }
+
+    Sequence *seqAux = (qAuxProfileDbr != NULL)
+        ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
+        : NULL;
+    const unsigned char xPrimary = subMat->aa2num[static_cast<int>('X')];
+    const int maskThreshold = par.maskNrepeats + 1;
+    // Batch queries in local GPU mode so large uncached DBs are streamed once per batch instead of once per query.
+    const size_t batchMax = serverMode ? 1 : (packedTarget ? 32 : 64);
+    std::vector<std::vector<char>> batchQuerySeq(batchMax);
+    std::vector<std::vector<int8_t>> batchProfile(batchMax), batchProfileAux(batchMax);
+    std::vector<const char*> batchQueryPtr;
+    std::vector<int8_t*> batchPssm, batchPssmAux;
+    std::vector<int> batchLen;
+    std::vector<DBKeyType> batchKey;
+    std::vector<Marv::Result> batchResults;
+    std::vector<hit_t> shortResults;
+    std::vector<Matcher::result_t> resultsAln;
+
+    size_t profileBufferLength = par.maxSeqLen;
+    int8_t* profile = NULL;
+    if (isProfileQuery == false) {
+        profile = (int8_t*)malloc(subMat->alphabetSize * profileBufferLength * sizeof(int8_t));
+    }
+
+    std::string resultBuffer;
+    resultBuffer.reserve(262144);
+    char buffer[1024+32768];
+
+    size_t compBufferSize = (par.maxSeqLen + 1) * sizeof(float);
+    float *compositionBias = NULL;
+    if (par.compBiasCorrection == true) {
+        compositionBias = (float*)malloc(compBufferSize);
+        memset(compositionBias, 0, compBufferSize);
+    }
+
+    batchResults.assign(batchMax * topN, Marv::Result(0, 0, -1, -1));
+
     Marv* marv = NULL;
-    if (serverMode == 0) {
+    if (serverMode == false) {
        if (offsetData == NULL || lengthData == NULL) {
            Debug(Debug::ERROR) << "Invalid GPU database\n";
            EXIT(EXIT_FAILURE);
@@ -285,29 +855,43 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         }
         batchKey.emplace_back(queryKey);
         batchLen.emplace_back(qSeq.L);
-        if (packedTarget) {
+        if (serverMode == false) {
             const size_t slot = batchKey.size() - 1;
-            std::vector<int8_t> &profileAux = batchProfileAux[slot];
+            batchProfile[slot].assign(profile, profile + (size_t)subMat->alphabetSize * qSeq.L);
+            batchPssm.emplace_back(batchProfile[slot].data());
+            if (packedTarget) {
+                std::vector<int8_t> &profileAux = batchProfileAux[slot];
+                if (haveAuxQuery && fillAuxTable(profileAux, auxStates, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, 0) == false) {
+                    Debug(Debug::WARNING) << "No matching aux-channel profile for query " << queryKey
+                                          << "; scoring its aux channel as 0\n";
+                } else if (haveAuxQuery == false) {
+                    profileAux.assign((size_t)auxStates * qSeq.L, 0);
+                }
+                batchPssmAux.emplace_back(profileAux.data());
+            } else {
+                batchQuerySeq[slot].assign(reinterpret_cast<const char *>(qSeq.numSequence),
+                                           reinterpret_cast<const char *>(qSeq.numSequence) + qSeq.L);
+                batchQueryPtr.emplace_back(batchQuerySeq[slot].data());
+            }
+        } else if (packedTarget) {
+            std::vector<int8_t> &profileAux = batchProfileAux[0];
             if (haveAuxQuery && fillAuxTable(profileAux, auxStates, qSeq, queryKey, subMatAux, qAuxProfileDbr, seqAux, 0) == false) {
                 Debug(Debug::WARNING) << "No matching aux-channel profile for query " << queryKey
                                       << "; scoring its aux channel as 0\n";
             } else if (haveAuxQuery == false) {
                 profileAux.assign((size_t)auxStates * qSeq.L, 0);
             }
-            batchProfile[slot].assign(profile, profile + (size_t)subMat->alphabetSize * qSeq.L);
-            batchPssm.emplace_back(batchProfile[slot].data());
             batchPssmAux.emplace_back(profileAux.data());
         }
         if (batchKey.size() < batchMax && id + 1 < qdbr->getSize()) {
             continue;
         }
         std::vector<Marv::Stats> batchStats(batchKey.size());
-        if (serverMode == 0 && packedTarget) {
+        if (serverMode == false && packedTarget) {
             batchStats = marv->search_scoreOnly_foldseek(batchResults.data(), batchLen, batchPssm, batchPssmAux, (int)topN,
                                                          true, true, (char)xPrimary, maskThreshold);
-        } else if (serverMode == 0) {
-            batchStats[0] = marvSearch(*marv, gapped, reinterpret_cast<const char *>(qSeq.numSequence), qSeq.L, profile,
-                                       par.maxResListLen, batchResults.data());
+        } else if (serverMode == false) {
+            batchStats = marvSearchBatch(*marv, gapped, batchQueryPtr, batchLen, batchPssm, (int)topN, batchResults.data());
         } else {
             bool claimed = false;
             while (!claimed) {
@@ -369,80 +953,18 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         }
 
         for (size_t slot = 0; slot < batchKey.size(); slot++) {
-            queryKey = batchKey[slot];
             const Marv::Result *results = batchResults.data() + slot * topN;
             const Marv::Stats &stats = batchStats[slot];
-            for(size_t i = 0; i < stats.results; i++){
-                DBKeyType targetKey = tdbr->getDbKey(results[i].id);
-                int score = results[i].score;
-                if(taxonomyHook != NULL){
-                    TaxID currTax = taxonomyHook->taxonomyMapping->lookup(targetKey);
-                    if (taxonomyHook->expression[0]->isAncestor(currTax) == false) {
-                        continue;
-                    }
-                }
-                // check if evalThr != inf
-                // double evalue = 0.0;
-                // if (par.evalThr < std::numeric_limits<double>::max()) {
-                //     evalue = evaluer->computeEvalue(score, qSeq.L);
-                // }
-                // bool hasEvalue = (evalue <= par.evalThr);
-                bool hasDiagScore = (score > par.minDiagScoreThr);
-
-                const bool isIdentity = (queryKey == targetKey && (par.includeIdentity || sameDB))? true : false;
-                // --filter-hits
-                if (isIdentity || hasDiagScore) {
-                    if(par.prefMode == Parameters::PREF_MODE_UNGAPPED_AND_GAPPED){
-                        Matcher::result_t res;
-                        res.dbKey = targetKey;
-                        res.eval = evaluer->computeEvalue(score, batchLen[slot]);
-                        res.dbEndPos = results[i].dbEndPos;
-                        res.dbLen = tdbr->getSeqLen(results[i].id);
-                        res.qEndPos =  results[i].qEndPos;
-                        res.qLen = batchLen[slot];
-                        unsigned int qAlnLen = std::max(static_cast<unsigned int>(res.qEndPos), static_cast<unsigned int>(1));
-                        unsigned int dbAlnLen = std::max(static_cast<unsigned int>(res.dbEndPos), static_cast<unsigned int>(1));
-                        //seqId = (alignment.score1 / static_cast<float>(std::max(dbAlnLen, qAlnLen)))  * 0.1656 + 0.1141;
-                        res.seqId = Matcher::estimateSeqIdByScorePerCol(score, qAlnLen, dbAlnLen);
-                        res.qcov = SmithWaterman::computeCov(0, res.qEndPos, res.qLen );
-                        res.dbcov = SmithWaterman::computeCov(0, res.dbEndPos, res.dbLen );
-                        res.score = evaluer->computeBitScore(score);
-                        if(Alignment::checkCriteria(res, isIdentity, par.evalThr,  par.seqIdThr,  par.alnLenThr,  par.covMode,  par.covThr)){
-                            resultsAln.emplace_back(res);
-                        }
-                    } else {
-                        hit_t hit;
-                        hit.seqId = targetKey;
-                        hit.prefScore = score;
-                        hit.diagonal = 0;
-                        shortResults.emplace_back(hit);
-                    }
-                }
-            }
-            if(par.prefMode == Parameters::PREF_MODE_UNGAPPED_AND_GAPPED) {
-                SORT_PARALLEL(resultsAln.begin(), resultsAln.end(), Matcher::compareHits);
-                size_t maxSeqs = std::min(par.maxResListLen, resultsAln.size());
-                for (size_t i = 0; i < maxSeqs; ++i) {
-                    size_t len = Matcher::resultToBuffer(buffer, resultsAln[i], false);
-                    resultBuffer.append(buffer, len);
-                }
-            }else{
-                SORT_PARALLEL(shortResults.begin(), shortResults.end(), hit_t::compareHitsByScoreAndId);
-                size_t maxSeqs = std::min(par.maxResListLen, shortResults.size());
-                for (size_t i = 0; i < maxSeqs; ++i) {
-                    size_t len = QueryMatcher::prefilterHitToBuffer(buffer, shortResults[i]);
-                    resultBuffer.append(buffer, len);
-                }
-            }
-
-            resultWriter.writeData(resultBuffer.c_str(), resultBuffer.length(), queryKey, 0);
-            resultBuffer.clear();
-            shortResults.clear();
-            resultsAln.clear();
+            writeGpuPrefilterResults(
+                par, tdbr, sameDB, resultWriter, evaluer, taxonomyHook,
+                batchKey[slot], batchLen[slot], results, stats.results,
+                false, 0, shortResults, resultsAln, resultBuffer, buffer
+            );
             progress.updateProgress();
         }
         batchKey.clear();
         batchLen.clear();
+        batchQueryPtr.clear();
         batchPssm.clear();
         batchPssmAux.clear();
     }
@@ -853,7 +1375,7 @@ int prefilterInternal(int argc, const char **argv, const Command &command, int m
     }
     if(par.gpu){
 #ifdef HAVE_CUDA
-        runFilterOnGpu(par, subMat, subMatAux, qdbr, tdbr, qAuxProfileDbr, sameDB,
+        runFilterOnGpu(par, subMat, subMatAux, tinySubMat, qdbr, tdbr, qAuxProfileDbr, sameDB,
                        resultWriter, evaluer, taxonomyHook);
 #else
         Debug(Debug::ERROR) << "MMseqs2 was compiled without CUDA support\n";

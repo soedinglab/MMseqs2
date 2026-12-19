@@ -31,9 +31,12 @@
 #include <thrust/execution_policy.h>
 
 #include <iostream>
-// #include <string>
+#include <thread>
 #include <vector>
 #include <memory>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 // #include <string_view>
 // #include <optional>
 // #include <sstream>
@@ -514,6 +517,16 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         
         }
         RevertDeviceId rdi{};
+
+        #if !defined(__METAL_BACKEND__) && !defined(__SIMD_BACKEND__)
+        #if defined(_OPENMP)
+        const int maxThreads = std::max(1, omp_get_max_threads());
+        #else
+        const int maxThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        #endif
+        const int threadsPerGpu = maxThreads / std::max(1, int(deviceIds.size()));
+        numCopyThreadsPerGpu = std::clamp(threadsPerGpu, 1, 8);
+        #endif
 
         initializeGpus();
 
@@ -1254,14 +1267,10 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         //for now, multi-gpu will always gather the data on the host and transfer it to gpu 0
         const int numGpus = deviceIds.size();
 
-        prefetchDBToGpus();
-
-        // std::vector<ReferenceIdT> sortedSubsetRefIds(subsetRefIds.begin(), subsetRefIds.end());
-        // std::sort(sortedSubsetRefIds.begin(), sortedSubsetRefIds.end());
-        const size_t numCachedSubjects = workingSets[0]->d_cacheddb->getNumSubjects();
         auto cachedTargetSubjectIdsEnd = sortedSubsetRefIds.begin();
-
         if(numGpus == 1){
+            prefetchDBToGpus();
+            const size_t numCachedSubjects = workingSets[0]->d_cacheddb->getNumSubjects();
             cachedTargetSubjectIdsEnd = std::lower_bound(sortedSubsetRefIds.begin(), sortedSubsetRefIds.end(), numCachedSubjects);
         }
         const size_t numCachedTargetSubjects = std::distance(sortedSubsetRefIds.begin(), cachedTargetSubjectIdsEnd);
@@ -1384,10 +1393,16 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
             cudaStream_t stream = streams[0];
 
             helpers::CpuTimer targetGatherTimer("targetGatherTimer");
+            size_t totalUncachedBytes = 0;
+            const auto& data = fullHostDB.getData();
+            for(size_t i = 0; i < numUncachedTargetSubjects; i++){
+                const ReferenceIdT subjectId = *(cachedTargetSubjectIdsEnd + i);
+                totalUncachedBytes += data.offsets()[subjectId+1] - data.offsets()[subjectId];
+            }
             std::vector<char> targetChars;
+            targetChars.reserve(totalUncachedBytes);
             std::vector<size_t> targetOffsets(numUncachedTargetSubjects+1, 0);
             std::vector<SequenceLengthT> targetLengths(numUncachedTargetSubjects);
-            const auto& data = fullHostDB.getData();
             for(size_t i = 0; i < numUncachedTargetSubjects; i++){
                 const ReferenceIdT subjectId = *(cachedTargetSubjectIdsEnd + i);
                 const size_t offsetBegin = data.offsets()[subjectId];
@@ -1418,13 +1433,20 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                 memoryConfig.maxBatchSequences
             );
 
+            size_t maxSubsetBytes = 0;
+            size_t maxSubsetSeqs = 0;
+            for(const auto& batchPlan : targetBatchPlans){
+                maxSubsetBytes = std::max(maxSubsetBytes, batchPlan.usedBytes);
+                maxSubsetSeqs = std::max(maxSubsetSeqs, batchPlan.usedSeq);
+            }
+
             thrust::device_vector<char, thrust_async_allocator<char>> d_subsetChars{thrust_async_allocator<char>(stream)};
             thrust::device_vector<SequenceLengthT, thrust_async_allocator<SequenceLengthT>> d_subsetLengths{thrust_async_allocator<SequenceLengthT>(stream)};
             thrust::device_vector<size_t, thrust_async_allocator<size_t>> d_subsetOffsets{thrust_async_allocator<size_t>(stream)};
 
-            d_subsetChars.resize(getSequenceCharsAllocationSize(memoryConfig.maxBatchBytes), thrust::no_init);
-            d_subsetLengths.resize(memoryConfig.maxBatchSequences, thrust::no_init);
-            d_subsetOffsets.resize(memoryConfig.maxBatchSequences+1, thrust::no_init);
+            d_subsetChars.resize(getSequenceCharsAllocationSize(maxSubsetBytes), thrust::no_init);
+            d_subsetLengths.resize(maxSubsetSeqs, thrust::no_init);
+            d_subsetOffsets.resize(maxSubsetSeqs+1, thrust::no_init);
 
             for(const auto& batchPlan : targetBatchPlans){
 
@@ -1789,10 +1811,12 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
 
             size_t freeMem, totalMem;
             CUDACHECK(cudaMemGetInfo(&freeMem, &totalMem));
-            constexpr size_t safety = 256*1024*1024;
-            size_t memlimit = std::min(freeMem, memoryConfig.maxGpuMem);
-            if(memlimit > safety){
-                memlimit -= safety;
+            constexpr size_t minSafetyBytes = 256ull * 1024 * 1024;
+            const size_t dynamicSafetyBytes = std::max(minSafetyBytes, std::min(totalMem / 8, size_t(2) << 30));
+            const size_t usableFreeBytes = (freeMem > dynamicSafetyBytes) ? (freeMem - dynamicSafetyBytes) : freeMem;
+            size_t memlimit = std::min(usableFreeBytes, memoryConfig.maxGpuMem);
+            if(memoryConfig.maxGpuMem < usableFreeBytes && memlimit > minSafetyBytes){
+                memlimit -= minSafetyBytes;
             }
             memlimit = std::min(memlimit, marvBackendMaxBufferLength());
 

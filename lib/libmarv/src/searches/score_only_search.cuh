@@ -94,6 +94,7 @@ struct ScoreOnlySearch{
 
     std::vector<int> currentQueryLengths;
     std::vector<std::pair<int,int>> currentMinMaxValuesInPssms;
+    std::vector<int64_t> currentMaxPossibleScores;
     bool int8IsAllowed;
 
     GpuDatabase* gpuDatabase;

@@ -16,6 +16,7 @@
 #include "searches/score_only_search.cuh"
 #include "searches/score_endpos_search.cuh"
 #include "searches/score_only_foldseek_search.cuh"
+#include "searches/seeded_search.cuh"
 #include "aligners/make_aligner_headers.cuh"
 
 namespace b64 {
@@ -23,30 +24,161 @@ namespace b64 {
 }
 #include "marv.h"
 
-// score-only search workspace retained between calls, owned by the Marv instance
+template <typename InterfaceT>
+struct AlignerPool {
+    std::vector<std::unique_ptr<InterfaceT>> owned;
+    std::vector<InterfaceT*> rawPtrs;
+
+    void clear() noexcept {
+        rawPtrs.clear();
+        owned.clear();
+    }
+
+    template <typename FactoryT>
+    cuda::std::span<InterfaceT*> getOrCreate(const std::vector<int>& deviceIds, FactoryT&& factory) {
+        if (owned.empty()) {
+            libmarv::RevertDeviceId revertDevice{};
+            std::vector<std::unique_ptr<InterfaceT>> createdOwned;
+            std::vector<InterfaceT*> createdPtrs;
+            createdOwned.reserve(deviceIds.size());
+            createdPtrs.reserve(deviceIds.size());
+            for (int deviceId : deviceIds) {
+                CUDACHECK(cudaSetDevice(deviceId));
+                createdOwned.emplace_back(factory());
+                createdPtrs.push_back(createdOwned.back().get());
+            }
+            owned = std::move(createdOwned);
+            rawPtrs = std::move(createdPtrs);
+        }
+        return cuda::std::span<InterfaceT*>(rawPtrs.data(), rawPtrs.size());
+    }
+};
+
+// score-only / endpos search workspaces and aligners retained between calls, owned by the Marv instance
 struct SearchWorkspaceCache {
     std::unique_ptr<libmarv::ScoreOnlySearch> search;
+    std::unique_ptr<libmarv::ScoreEndposSearch> endposSearch;
     size_t maxBytes = 0;
     // Foldseek search state, kept like search; shared_ptr because the Foldseek search is not built for every backend
     std::shared_ptr<libmarv::ScoreOnlyFoldseekSearch> foldseekSearch;
 
-    std::unique_ptr<libmarv::ScoreOnlySearch> acquire(libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
+    // Cached per-GPU aligner tables (avoids re-instantiating ~94 aligner configs & CUDA queries per search)
+    std::vector<int> cachedDeviceIds;
+    AlignerPool<libmarv::MultiConfigScoreOnlyAlignerInterface> gapless8Pool;
+    AlignerPool<libmarv::MultiConfigScoreOnlyAlignerInterface> gapless16Pool;
+    AlignerPool<libmarv::MultiConfigScoreOnlyAlignerInterface> gapless32Pool;
+    AlignerPool<libmarv::MultiConfigScoreOnlyAlignerInterface> sw32Pool;
+    AlignerPool<libmarv::MultiConfigScoreWithEndPosAlignerInterface> endposGapless16Pool;
+    AlignerPool<libmarv::MultiConfigScoreWithEndPosAlignerInterface> endposSW32Pool;
+
+    void ensureDevices(const std::vector<int>& deviceIds) {
+        if (cachedDeviceIds != deviceIds) {
+            gapless8Pool.clear();
+            gapless16Pool.clear();
+            gapless32Pool.clear();
+            sw32Pool.clear();
+            endposGapless16Pool.clear();
+            endposSW32Pool.clear();
+            cachedDeviceIds = deviceIds;
+        }
+    }
+
+    cuda::std::span<libmarv::MultiConfigScoreOnlyAlignerInterface*> getScoreOnlyAligners(
+        const std::vector<int>& deviceIds, libmarv::ScanType scanType, int bits) {
+        ensureDevices(deviceIds);
+        if (scanType == libmarv::ScanType::Gapless) {
+            if (bits == 8) return gapless8Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_gapless_aligner_8bit);
+            if (bits == 16) return gapless16Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_gapless_aligner_16bit);
+            return gapless32Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_gapless_aligner_32bit);
+        }
+        if (scanType == libmarv::ScanType::SW) {
+            return sw32Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_sw_aligner_32bit);
+        }
+        throw std::runtime_error("invalid scanType for score search");
+    }
+
+    cuda::std::span<libmarv::MultiConfigScoreWithEndPosAlignerInterface*> getEndposAligners(
+        const std::vector<int>& deviceIds, libmarv::ScanType scanType) {
+        ensureDevices(deviceIds);
+        if (scanType == libmarv::ScanType::Gapless_Endpos) {
+            return endposGapless16Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_gapless_endpos_aligner_16bit);
+        }
+        if (scanType == libmarv::ScanType::SW_Endpos) {
+            return endposSW32Pool.getOrCreate(deviceIds, libmarv::make_multiconfig_sw_endpos_aligner_32bit);
+        }
+        throw std::runtime_error("invalid scanType for score endpos search");
+    }
+
+    void resetWorkspaces() noexcept {
+        search.reset();
+        endposSearch.reset();
+        foldseekSearch.reset();
+    }
+
+    template <typename SearchT>
+    std::unique_ptr<SearchT> acquireWorkspace(
+        std::unique_ptr<SearchT>& cachedSlot, libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
         const int effectiveOutput = int(std::min(size_t(outputSize), std::max(size_t(1), db.getNumSequences())));
         const int effectiveTopN = int(std::min(size_t(topN), db.getNumSequences()));
-        if (search && search->kernelOutputArraySize == effectiveOutput
-            && search->maxTopNSize >= effectiveTopN && search->maxNumQueries >= queries) {
-            search->gpuDatabase = &db;
-            search->topNSize = effectiveTopN;
-            return std::move(search);
+        if (cachedSlot && cachedSlot->kernelOutputArraySize >= effectiveOutput
+            && cachedSlot->maxTopNSize >= effectiveTopN && cachedSlot->maxNumQueries >= queries) {
+            cachedSlot->gpuDatabase = &db;
+            cachedSlot->topNSize = effectiveTopN;
+            return std::move(cachedSlot);
         }
-        search.reset();
-        return std::make_unique<libmarv::ScoreOnlySearch>(db, outputSize, topN, queries);
+        cachedSlot.reset();
+        return std::make_unique<SearchT>(db, outputSize, topN, queries);
     }
-    void recycle(std::unique_ptr<libmarv::ScoreOnlySearch> s) {
-        s->releaseQueryResources();
-        if (maxBytes && s->workspaceBytes() <= maxBytes) search = std::move(s);
+
+    template <typename SearchT>
+    void recycleWorkspace(std::unique_ptr<SearchT>& cachedSlot, std::unique_ptr<SearchT> searchInstance) {
+        searchInstance->releaseQueryResources();
+        if (maxBytes && searchInstance->workspaceBytes() <= maxBytes) {
+            cachedSlot = std::move(searchInstance);
+        }
+    }
+
+    std::unique_ptr<libmarv::ScoreOnlySearch> acquire(libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
+        return acquireWorkspace(search, db, outputSize, topN, queries);
+    }
+    void recycle(std::unique_ptr<libmarv::ScoreOnlySearch> searchInstance) {
+        recycleWorkspace(search, std::move(searchInstance));
+    }
+
+    std::unique_ptr<libmarv::ScoreEndposSearch> acquireEndpos(libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
+        return acquireWorkspace(endposSearch, db, outputSize, topN, queries);
+    }
+    void recycleEndpos(std::unique_ptr<libmarv::ScoreEndposSearch> searchInstance) {
+        recycleWorkspace(endposSearch, std::move(searchInstance));
     }
 };
+
+template <typename SearchT>
+struct WorkspaceRecycleGuard {
+    SearchWorkspaceCache& cache;
+    std::unique_ptr<SearchT>& searchInstance;
+    void (SearchWorkspaceCache::*recycleMethod)(std::unique_ptr<SearchT>);
+    int uncaughtOnEntry = std::uncaught_exceptions();
+
+    ~WorkspaceRecycleGuard() {
+        // Discard a failed search workspace; retain a successful one.
+        if (uncaughtOnEntry == std::uncaught_exceptions() && searchInstance) {
+            (cache.*recycleMethod)(std::move(searchInstance));
+        }
+    }
+};
+
+static int64_t computePssmScoreUpperBound(const int8_t* queryPssm, int pssmRows, size_t queryLength) noexcept {
+    int64_t scoreUpperBound = 0;
+    for (size_t col = 0; col < queryLength; ++col) {
+        int columnMax = 0;
+        for (int row = 0; row < pssmRows; ++row) {
+            columnMax = std::max(columnMax, int(queryPssm[size_t(row) * queryLength + col]));
+        }
+        scoreUpperBound += columnMax;
+    }
+    return scoreUpperBound;
+}
 
 std::vector<Marv::Stats> convertSearchResultToMarvResults(
     Marv::Result* results,
@@ -111,72 +243,34 @@ std::vector<libmarv::SearchResult> do_search_scoreOnly_impl(
     cuda::std::span<cudaStream_t> streamsSpan(streams.data(), streams.size());
 
     const int numQueries = queries.size();
-    const int numGpus = deviceIds.size();
 
-    std::vector<std::unique_ptr<libmarv::MultiConfigScoreOnlyAlignerInterface>> scoreOnlyAlignerVector;
-    std::vector<libmarv::MultiConfigScoreOnlyAlignerInterface*> scoreOnlyAlignerPtrVector;    
-    for(int i = 0; i < numGpus; i++){
-        CUDACHECK(cudaSetDevice(deviceIds[i]));
-        if(scanType == libmarv::ScanType::Gapless){
-            if(int8IsAllowed){
-                scoreOnlyAlignerVector.emplace_back(libmarv::make_multiconfig_gapless_aligner_8bit());
-            }else{
-                scoreOnlyAlignerVector.emplace_back(libmarv::make_multiconfig_gapless_aligner_16bit());
-            }
-        }else if(scanType == libmarv::ScanType::SW){
-            scoreOnlyAlignerVector.emplace_back(libmarv::make_multiconfig_sw_aligner_32bit());
-        }else{
-            throw std::runtime_error("invalid scanType for score search");
-        }
-        scoreOnlyAlignerPtrVector.push_back(scoreOnlyAlignerVector.back().get());
-    }
-    cuda::std::span<libmarv::MultiConfigScoreOnlyAlignerInterface*> alignerSpan(scoreOnlyAlignerPtrVector.data(), scoreOnlyAlignerPtrVector.size());
+    auto alignerSpan = workspaceCache.getScoreOnlyAligners(
+        deviceIds, scanType, (scanType == libmarv::ScanType::Gapless) ? (int8IsAllowed ? 8 : 16) : 32
+    );
 
-
-    std::optional<cuda::std::span<libmarv::MultiConfigScoreOnlyAlignerInterface*>> overflowAlignerSpan_optional = std::nullopt;
-
-    std::vector<std::unique_ptr<libmarv::MultiConfigScoreOnlyAlignerInterface>> overflowAlignerVector;
-    std::vector<libmarv::MultiConfigScoreOnlyAlignerInterface*> overflowAlignerPtrVector;    
     // one correction pass: the 16-bit retry must be exact, FP16 aligners are not above 2048
-    std::vector<int64_t> scoreBounds(numQueries, 0);
-    if(int8IsAllowed && handleOverflows && scanType == libmarv::ScanType::Gapless){
-        for(int q = 0; q < numQueries; ++q){
-            const size_t length = queries[q].size();
-            for(size_t c = 0; c < length; ++c){
-                int columnMax = 0;
-                for(int r = 0; r < pssmRows; ++r)
-                    columnMax = std::max(columnMax, int(queryPssms[q][size_t(r) * length + c]));
-                scoreBounds[q] += columnMax;
-            }
-        }
-    }
-    for(int i = 0; i < numGpus; i++){
-        CUDACHECK(cudaSetDevice(deviceIds[i]));
-        if(scanType == libmarv::ScanType::Gapless){
-            if(int8IsAllowed){
-                auto retry = libmarv::make_multiconfig_gapless_aligner_16bit();
-                for(int q = 0; handleOverflows && q < numQueries; ++q){
-                    const auto type = retry->getScoreDatatype(queries[q].size());
-                    const int64_t limit = type == libmarv::Datatype::Half2 ? 2048 :
-                        type == libmarv::Datatype::Short2 ? 32767 :
-                        type == libmarv::Datatype::Float ? 16777216 : std::numeric_limits<int>::max();
-                    if(scoreBounds[q] > limit){
-                        retry = libmarv::make_multiconfig_gapless_aligner_32bit();
+    int overflowBits = 32;
+    if(scanType == libmarv::ScanType::Gapless && int8IsAllowed){
+        overflowBits = 16;
+        if(handleOverflows){
+            auto retry16Aligners = workspaceCache.getScoreOnlyAligners(deviceIds, libmarv::ScanType::Gapless, 16);
+            for(int queryIdx = 0; queryIdx < numQueries && overflowBits == 16; ++queryIdx){
+                const size_t queryLength = queries[queryIdx].size();
+                const int64_t scoreUpperBound = computePssmScoreUpperBound(queryPssms[queryIdx], pssmRows, queryLength);
+                for(auto* aligner : retry16Aligners){
+                    const auto scoreType = aligner->getScoreDatatype(queryLength);
+                    const int64_t exactLimit = scoreType == libmarv::Datatype::Half2 ? 2048 :
+                        scoreType == libmarv::Datatype::Short2 ? 32767 :
+                        scoreType == libmarv::Datatype::Float ? 16777216 : std::numeric_limits<int>::max();
+                    if(scoreUpperBound > exactLimit){
+                        overflowBits = 32;
                         break;
                     }
                 }
-                overflowAlignerVector.emplace_back(std::move(retry));
-            }else{
-                overflowAlignerVector.emplace_back(libmarv::make_multiconfig_gapless_aligner_32bit());
             }
-        }else if(scanType == libmarv::ScanType::SW){
-            overflowAlignerVector.emplace_back(libmarv::make_multiconfig_sw_aligner_32bit()); //does not make sense to use the same aligner. only for testing
-        }else{
-            throw std::runtime_error("invalid scanType for score search");
         }
-        overflowAlignerPtrVector.push_back(overflowAlignerVector.back().get());
     }
-    overflowAlignerSpan_optional = cuda::std::span<libmarv::MultiConfigScoreOnlyAlignerInterface*>(overflowAlignerPtrVector.data(), overflowAlignerPtrVector.size());
+    auto overflowAlignerSpan = workspaceCache.getScoreOnlyAligners(deviceIds, scanType, overflowBits);
 
     std::vector<cuda::std::mdspan<std::int8_t, cuda::std::dextents<int,2>>> queryPssmViews;
 
@@ -187,21 +281,21 @@ std::vector<libmarv::SearchResult> do_search_scoreOnly_impl(
         queryPssmViews.emplace_back(queryPssms[queryIndex], pssmRows, queryLength);
     }
 
-    const int kernelOutputArraySize = scoreOnlyAlignerPtrVector[0]->preferredKernelOutputArraySize();
+    int kernelOutputArraySize = alignerSpan[0]->preferredKernelOutputArraySize();
+    if(numQueries > 1){
+        // Keep batched output arrays within ~256 MB per GPU without ever exceeding preferredKernelOutputArraySize.
+        const size_t budgetSeqs = (256ull * 1024 * 1024) / (8ull * size_t(numQueries));
+        kernelOutputArraySize = int(std::min(size_t(kernelOutputArraySize), std::max(size_t(65536), budgetSeqs)));
+    }
     auto search = workspaceCache.acquire(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
-    struct RecycleSearch {
-        SearchWorkspaceCache& cache;
-        std::unique_ptr<libmarv::ScoreOnlySearch>& search;
-        int exceptions = std::uncaught_exceptions();
-        ~RecycleSearch() { // a failed search is discarded, a successful one retains its workspace
-            if (exceptions == std::uncaught_exceptions()) cache.recycle(std::move(search));
-        }
-    } recycle{workspaceCache, search};
+    WorkspaceRecycleGuard<libmarv::ScoreOnlySearch> recycleGuard{
+        workspaceCache, search, &SearchWorkspaceCache::recycle
+    };
     auto& scoreOnlySearch = *search;
 
     auto overflowSettings = libmarv::OverflowSettings::withoutOverflowCorrection();
     if(handleOverflows){
-        overflowSettings = libmarv::OverflowSettings::withOverflowCorrection(overflowAlignerSpan_optional.value());
+        overflowSettings = libmarv::OverflowSettings::withOverflowCorrection(overflowAlignerSpan);
     }
 
     if(subsetIdsPtr == nullptr){
@@ -256,7 +350,8 @@ libmarv::SearchResult do_search_scoreOnly_impl(
 
 
 std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
-    libmarv::GpuDatabase& gpuDatabase, 
+    libmarv::GpuDatabase& gpuDatabase,
+    SearchWorkspaceCache& workspaceCache,
     const std::vector<std::string_view>& queries, 
     const std::vector<int8_t*> queryPssms,
     int topNSize, 
@@ -268,46 +363,10 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     std::vector<libmarv::ReferenceIdT>* subsetIdsPtr //nullptr if unused
 ){
     const std::vector<int>& deviceIds = gpuDatabase.getDeviceIds();
-    
-    std::vector<cudaStream_t> streams{cudaStreamPerThread};
-    cuda::std::span<cudaStream_t> streamsSpan(streams.data(), streams.size());
-
     const int numQueries = queries.size();
-    const int numGpus = deviceIds.size();
 
-    std::vector<std::unique_ptr<libmarv::MultiConfigScoreWithEndPosAlignerInterface>> scoreEndposAlignerVector;
-    std::vector<libmarv::MultiConfigScoreWithEndPosAlignerInterface*> scoreEndposAlignerPtrVector;    
-    for(int i = 0; i < numGpus; i++){
-        CUDACHECK(cudaSetDevice(deviceIds[i]));
-        if(scanType == libmarv::ScanType::Gapless_Endpos){
-            scoreEndposAlignerVector.emplace_back(libmarv::make_multiconfig_gapless_endpos_aligner_16bit());
-        }else if(scanType == libmarv::ScanType::SW_Endpos){
-            scoreEndposAlignerVector.emplace_back(libmarv::make_multiconfig_sw_endpos_aligner_32bit());
-        }else{
-            throw std::runtime_error("invalid scanType for score endpos search");
-        }
-        scoreEndposAlignerPtrVector.emplace_back(scoreEndposAlignerVector.back().get());
-    }
-    cuda::std::span<libmarv::MultiConfigScoreWithEndPosAlignerInterface*> alignerSpan(scoreEndposAlignerPtrVector.data(), scoreEndposAlignerPtrVector.size());
-
-
-    std::optional<cuda::std::span<libmarv::MultiConfigScoreWithEndPosAlignerInterface*>> overflowAlignerSpan_optional = std::nullopt;
-
-    std::vector<std::unique_ptr<libmarv::MultiConfigScoreWithEndPosAlignerInterface>> overflowAlignerVector;
-    std::vector<libmarv::MultiConfigScoreWithEndPosAlignerInterface*> overflowAlignerPtrVector;    
-    for(int i = 0; i < numGpus; i++){
-        CUDACHECK(cudaSetDevice(deviceIds[i]));
-        if(scanType == libmarv::ScanType::Gapless_Endpos){
-            overflowAlignerVector.emplace_back(libmarv::make_multiconfig_gapless_endpos_aligner_16bit());
-        }else if(scanType == libmarv::ScanType::SW_Endpos){
-            overflowAlignerVector.emplace_back(libmarv::make_multiconfig_sw_endpos_aligner_32bit()); //does not make sense to use the same aligner. only for testing
-        }else{
-            throw std::runtime_error("invalid scanType for score search");
-        }
-        overflowAlignerPtrVector.push_back(overflowAlignerVector.back().get());
-    }
-    overflowAlignerSpan_optional = cuda::std::span<libmarv::MultiConfigScoreWithEndPosAlignerInterface*>(overflowAlignerPtrVector.data(), overflowAlignerPtrVector.size());
-
+    auto alignerSpan = workspaceCache.getEndposAligners(deviceIds, scanType);
+    auto overflowAlignerSpan = alignerSpan;
 
     std::vector<cuda::std::mdspan<std::int8_t, cuda::std::dextents<int,2>>> queryPssmViews;
 
@@ -323,12 +382,16 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
         // size to subset
         kernelOutputArraySize = std::min(kernelOutputArraySize, int(subsetIdsPtr->size()));
     }
-    libmarv::ScoreEndposSearch scoreEndposSearch(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    auto search = workspaceCache.acquireEndpos(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    WorkspaceRecycleGuard<libmarv::ScoreEndposSearch> recycleGuard{
+        workspaceCache, search, &SearchWorkspaceCache::recycleEndpos
+    };
+    auto& scoreEndposSearch = *search;
 
 
     auto overflowSettings = libmarv::OverflowSettings::withoutOverflowCorrection();
     if(handleOverflows){
-        overflowSettings = libmarv::OverflowSettings::withOverflowCorrection(overflowAlignerSpan_optional.value());
+        overflowSettings = libmarv::OverflowSettings::withOverflowCorrection(overflowAlignerSpan);
     }
 
     if(subsetIdsPtr == nullptr){    
@@ -356,7 +419,8 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
 }
 
 libmarv::SearchResult do_search_scoreEndpos_impl(
-    libmarv::GpuDatabase& gpuDatabase, 
+    libmarv::GpuDatabase& gpuDatabase,
+    SearchWorkspaceCache& workspaceCache,
     std::string_view query, 
     int8_t* queryPssm,
     int topNSize, 
@@ -368,7 +432,8 @@ libmarv::SearchResult do_search_scoreEndpos_impl(
     std::vector<libmarv::ReferenceIdT>* subsetIdsPtr //nullptr if unused
 ){
     auto resultvector = do_search_scoreEndpos_impl(
-        gpuDatabase, 
+        gpuDatabase,
+        workspaceCache,
         std::vector<std::string_view>{query}, std::vector<int8_t*>{queryPssm},
         topNSize, scanType, gop, gex, int8IsAllowed, handleOverflows, subsetIdsPtr
     );
@@ -568,8 +633,7 @@ Marv::~Marv() {
 }
 
 void Marv::releaseSearchWorkspace() {
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->foldseekSearch.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetWorkspaces();
 }
 
 std::vector<int> Marv::getDeviceIds() {
@@ -646,8 +710,7 @@ void Marv::setDbWithAllocation(void* dbhandle, const std::string& allocationinfo
 
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
     // OpaqueAllocationManager* manager = static_cast<OpaqueAllocationManager*>(allocationhandle);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->foldseekSearch.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetWorkspaces();
     gpuDatabase->setDatabase(dbPtr, allocations_remote);
 }
 
@@ -656,8 +719,7 @@ void Marv::setDb(void* dbhandle) {
     auto doNothingDeleter = [](libmarv::MMseqsDB*){ /* do nothing */ };
     std::shared_ptr<libmarv::MMseqsDB> dbPtr(static_cast<libmarv::MMseqsDB*>(db), doNothingDeleter);
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->foldseekSearch.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetWorkspaces();
     gpuDatabase->setDatabase(dbPtr);
 }
 
@@ -859,6 +921,7 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
 
     auto searchResultPerQuery = do_search_scoreEndpos_impl(
         *gpuDatabase,
+        *static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr),
         queryViews,
         queryPssms,
         topNSize,
@@ -949,10 +1012,12 @@ std::vector<Marv::Stats> Marv::search_scoreOnly_then_scoreEndpos_for_tops(
 
     std::vector<libmarv::SearchResult> swEndposResults;
 
+    auto* workspaceCache = static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr);
     for(int queryIndex = 0; queryIndex < numQueries; queryIndex++){
         swEndposResults.push_back(
             do_search_scoreEndpos_impl(
                 *gpuDatabase,
+                *workspaceCache,
                 queryViews[queryIndex],
                 queryPssms[queryIndex],
                 scoreOnlyResults[queryIndex].referenceIds.size(), //topNSize
@@ -1067,6 +1132,43 @@ Marv::Stats Marv::search_scoreOnly_foldseek(
         maskingLetter3di, maskingThreshold
     );
     return statsvector[0];
+}
+
+bool Marv::supportsSeededSearch() {
+#if defined(__METAL_BACKEND__) || defined(__SIMD_BACKEND__)
+    return false;
+#else
+    return true;
+#endif
+}
+
+void Marv::search_seeded_ungapped(
+    const char* targetData,
+    const size_t* targetOffsets,
+    const int32_t* targetLengths,
+    size_t numTargets,
+    size_t targetDataBytes,
+    size_t numQueries,
+    const unsigned char* const* querySeqs,
+    const int8_t* const* queryBiases,
+    const int* queryLengths,
+    const int8_t subMat21x21[441],
+    const SeededSearchConfig& config,
+    const std::function<void(size_t queryIdx, const Marv::Result* results, size_t count)>& onQueryResults
+) {
+#if defined(__METAL_BACKEND__) || defined(__SIMD_BACKEND__)
+    (void)targetData; (void)targetOffsets; (void)targetLengths; (void)numTargets; (void)targetDataBytes;
+    (void)numQueries; (void)querySeqs; (void)queryBiases; (void)queryLengths; (void)subMat21x21;
+    (void)config; (void)onQueryResults;
+    throw std::runtime_error("libmarv: GPU seeded ungapped search is only implemented on CUDA/HIP backends");
+#else
+    libmarv::runSeededUngappedSearch(
+        Marv::getDeviceIds(),
+        targetData, targetOffsets, targetLengths, numTargets, targetDataBytes,
+        numQueries, querySeqs, queryBiases, queryLengths, subMat21x21,
+        config, onQueryResults
+    );
+#endif
 }
 
 
