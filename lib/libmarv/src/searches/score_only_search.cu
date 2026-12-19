@@ -25,6 +25,9 @@
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/logical.h>
 #include <thrust/merge.h>
+#if !defined(__METAL_BACKEND__) && !defined(__SIMD_BACKEND__)
+#include <thrust/remove.h>
+#endif
 
 #if defined(__CUDACC__)
 #include <cub/cub.cuh>
@@ -47,6 +50,23 @@ namespace cub = hipcub;
 
 #include "../namespace.hpp"
 LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
+
+#if !defined(__METAL_BACKEND__) && !defined(__SIMD_BACKEND__)
+    // External linkage inside LIBMARV_NAMESPACE_WITH_NESTING (not anonymous namespace) because NVCC
+    // forbids types with internal linkage as template arguments to __global__ kernels (thrust::remove_if).
+    struct ScoreOnlyNotAboveTopNLast{
+        const int* lastTopNScore;
+        template<class Tuple>
+        __device__
+        bool operator()(const Tuple& scoreIndexTuple) const{
+            #if defined(__CUDACC__)
+            return cuda::std::get<0>(scoreIndexTuple) <= *lastTopNScore;
+            #else
+            return thrust::get<0>(scoreIndexTuple) <= *lastTopNScore;
+            #endif
+        }
+    };
+#endif
 
 
 
@@ -189,6 +209,7 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         overflowSettings = OverflowSettings::withoutOverflowCorrection();
         currentQueryLengths.clear();
         currentMinMaxValuesInPssms.clear();
+        currentMaxPossibleScores.clear();
     }
 
 
@@ -543,6 +564,7 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
 
             if(overflowSettings.checkForOverflow){
 
+                bool anyOverflowCheckLaunched = false;
                 { 
                     nvtx::ScopedRange srov("overflow_correction_count_overflows", 2);
                     std::fill_n(h_numOverflowsPerGpuPerQuery.data(), numGpus * numQueries, 0);
@@ -554,8 +576,12 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                                 const int overflowThreshold = getOverflowThreshold(queryIndex, scoreDatatype);
                                 auto overflowDatatype = overflowSettings.overflowAlignersScoreOnly[gpu]->getScoreDatatype(currentQueryLengths[queryIndex]);
                                 const int newThreshold = getOverflowThreshold(queryIndex, overflowDatatype);
+                                const bool canOverflow = (queryIndex < int(currentMaxPossibleScores.size()))
+                                    ? (currentMaxPossibleScores[queryIndex] >= int64_t(overflowThreshold))
+                                    : true;
                                 
-                                if(newThreshold > overflowThreshold){
+                                if(canOverflow && newThreshold > overflowThreshold){
+                                    anyOverflowCheckLaunched = true;
                                     CUDACHECK(cudaSetDevice(callbackInput[gpu].deviceId));
                                     cudaStream_t stream = cudaStreamPerThread;
 
@@ -590,10 +616,12 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                             }
                         }
                     }
-                    for(int gpu = 0; gpu < numGpus; gpu++){
-                        CUDACHECK(cudaSetDevice(deviceIds[gpu]));
-                        cudaStream_t stream = cudaStreamPerThread;
-                        CUDACHECK(cudaStreamSynchronize(stream))
+                    if(anyOverflowCheckLaunched){
+                        for(int gpu = 0; gpu < numGpus; gpu++){
+                            CUDACHECK(cudaSetDevice(deviceIds[gpu]));
+                            cudaStream_t stream = cudaStreamPerThread;
+                            CUDACHECK(cudaStreamSynchronize(stream))
+                        }
                     }
 
                     // std::cout << "num overflows\n";
@@ -603,7 +631,7 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                     // std::cout << "\n";
                 }
 
-                {
+                if(anyOverflowCheckLaunched){
                     nvtx::ScopedRange srov("overflow_correction_correct_overflows", 3);
                     for(int queryIndex = 0; queryIndex < numQueries; queryIndex++){
                         for(int gpu = 0; gpu < numGpus; gpu++){
@@ -773,9 +801,25 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
     }
 
     void ScoreOnlySearch::consumeKernelOutputArrays(int queryIndex, int gpu, cudaStream_t stream){
-        const int numGpus = deviceIds.size();
-            
         auto& ws = *workingSets[gpu];
+#if !defined(__METAL_BACKEND__) && !defined(__SIMD_BACKEND__)
+        // Discard candidates that cannot beat the current topN-th score before sorting
+        // (new local IDs are strictly larger, so equal scores also cannot displace earlier top-N entries).
+        if(ws.kernelOutputArrayUsedSize[queryIndex] > 0 && topNSize > 0 && resultSizePerQueryPerGpu[queryIndex][gpu] == topNSize){
+            CUDACHECK(cudaSetDevice(deviceIds[gpu]));
+            auto outputs = thrust::make_zip_iterator(
+                ws.getKernelOutputArrayScores(queryIndex),
+                ws.getKernelOutputArrayIndices(queryIndex)
+            );
+            auto keptEnd = thrust::remove_if(
+                thrust::cuda::par_nosync(thrust_async_allocator<char>(stream)).on(stream),
+                outputs,
+                outputs + ws.kernelOutputArrayUsedSize[queryIndex],
+                ScoreOnlyNotAboveTopNLast{ws.getTopN_scores(queryIndex).data() + topNSize - 1}
+            );
+            ws.kernelOutputArrayUsedSize[queryIndex] = int(keptEnd - outputs);
+        }
+#endif
         if(ws.kernelOutputArrayUsedSize[queryIndex] > 0){
             CUDACHECK(cudaSetDevice(deviceIds[gpu]));
 
@@ -1025,6 +1069,7 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         }
         currentQueryLengths.resize(numQueries);
         currentMinMaxValuesInPssms.resize(numQueries);
+        currentMaxPossibleScores.assign(numQueries, 0);
 
 
         const int numGpus = deviceIds.size();
@@ -1034,14 +1079,21 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
 
             int minValInPssm = std::numeric_limits<int>::max();
             int maxValInPssm = std::numeric_limits<int>::min();
-            for(int r = 0; r < hostQueryPssmViews[queryIndex].extent(0); r++){
-                for(int c = 0; c < hostQueryPssmViews[queryIndex].extent(1); c++){
-                    int val = hostQueryPssmViews[queryIndex](r,c);
-                    minValInPssm = std::min(minValInPssm, val);
-                    maxValInPssm = std::max(maxValInPssm, val);
+            int64_t maxPossibleScore = 0;
+            const int numRows = hostQueryPssmViews[queryIndex].extent(0);
+            const int numCols = hostQueryPssmViews[queryIndex].extent(1);
+            for(int col = 0; col < numCols; col++){
+                int columnMaxScore = 0;
+                for(int row = 0; row < numRows; row++){
+                    int scoreVal = hostQueryPssmViews[queryIndex](row, col);
+                    minValInPssm = std::min(minValInPssm, scoreVal);
+                    maxValInPssm = std::max(maxValInPssm, scoreVal);
+                    columnMaxScore = std::max(columnMaxScore, scoreVal);
                 }
+                maxPossibleScore += columnMaxScore;
             }
             currentMinMaxValuesInPssms[queryIndex] = std::make_pair(minValInPssm, maxValInPssm);
+            currentMaxPossibleScores[queryIndex] = maxPossibleScore;
 
             std::vector<std::unique_ptr<libmarv::GpuConvertedPSSM>> gpuStandardPssm_vec;
             std::vector<std::unique_ptr<libmarv::GpuConvertedPSSM>> gpuOverflowPssm_vec;
