@@ -569,7 +569,7 @@ size_t assignGroup(KmerPosition<T, includeAdjacency, IncludeSeqLen> *hashSeqPair
         }
 
         for (size_t elementIdx = startIdx; elementIdx <= endIdx; elementIdx++) {
-            size_t currKmer = hashSeqPair[elementIdx].kmer;
+            size_t currKmer = (elementIdx == endIdx) ? SIZE_T_MAX : hashSeqPair[elementIdx].kmer;
             if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
                 currKmer = BIT_SET(currKmer, 63);
             }
