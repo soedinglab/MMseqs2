@@ -874,7 +874,8 @@ s_align SmithWaterman::ssw_align_private (
 	}
 
 	// byte SW is faster than the block aligner on the short alignments it can score
-	if (align.word == 0) {
+	// the block aligner takes only gap costs with 0 < gap_extend < gap_open <= 128
+	if (align.word == 0 || gap_extend == 0 || gap_open <= gap_extend || gap_open > 128) {
 		return alignStartPosBacktrace<type>(db_sequence, db_length, gap_open, gap_extend, alignmentMode, backtrace, align, evaluer, covMode, covThr, correlationScoreWeight, maskLen);
 	}
 
