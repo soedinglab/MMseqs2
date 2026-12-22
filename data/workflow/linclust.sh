@@ -116,8 +116,9 @@ if [ "$LINCLUST_MODULE" = "linclust2" ]; then
                 || fail "mergedbs clu_aln died"
         else
             # shellcheck disable=SC2086
-            "$MMSEQS" mvdb "${TMP_PATH}/clu_aln" "${2}_aln" ${VERBOSITY} \
-                || fail "mvdb clu_aln died"
+            "$MMSEQS" mergedbs "${2}" "${2}_aln" "${TMP_PATH}/clu_aln" \
+                --merge-filter-target 1 ${VERBOSITY} \
+                || fail "mergedbs clu_aln died"
         fi
     fi
 
