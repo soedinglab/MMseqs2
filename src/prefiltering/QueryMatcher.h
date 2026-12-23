@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include "itoa.h"
 #include "EvalueComputation.h"
-#include "CacheFriendlyOperations.h"
+#include "FastHighBitMatcher.h"
 #include "UngappedAlignment.h"
 #include "KmerGenerator.h"
 
@@ -63,7 +63,8 @@ public:
 
     // returns result for the sequence
     // identityId is the id of the identical sequence in the target database if there is any, DB_LOCAL_ID_INVALID otherwise
-    std::pair<hit_t*, size_t> matchQuery(Sequence *querySeq, DBLocalId identityId, bool isNucleotide);
+    std::pair<hit_t*, size_t> matchQuery(Sequence *querySeq, DBLocalId identityId, bool isNucleotide,
+                                         Sequence *querySeqAux = NULL);
 
     void setQueryMatcherHook(QueryMatcherHook* hook) {
         this->hook = hook;
@@ -155,16 +156,13 @@ protected:
     // kmer threshold for kmer generator
     short kmerThr;
 
-    size_t maxDbMatches;
     size_t dbSize;
-
-    // result hit buffer
-    //CacheFriendlyOperations * diagonalMatcher;
-    unsigned int activeCounter;
 
     // matcher for diagonal
     UngappedAlignment *ungappedAlignment;
     UngappedAlignment *ungappedAlignmentAux;
+    // ungappedAlignmentAux holds a profile of the current query
+    bool queryHasAux;
 
     // score distribution of current query
     unsigned int *scoreSizes;
@@ -172,26 +170,15 @@ protected:
     // result hit buffer
     hit_t *resList;
 
-    // i position to hits pointer
-    IndexEntryLocal **indexPointer;
-
-    // keeps data in inner loop
-    IndexEntryLocal *__restrict databaseHits;
-
-    // evaluated bins
+    // evaluated bins (grows on demand; streamed/collapsed on bin boundaries in --diag-score 1)
     CounterResult *foundDiagonals;
-
-    // size of max diagonalMatcher result objects
     size_t foundDiagonalsSize;
-
-    // last data pointer (for overflow check)
-    IndexEntryLocal *lastSequenceHit;
+    size_t peakFoundDiagonals;
 
     // max seq. per query
     size_t maxHitsPerQuery;
 
     float *compositionBias;
-    unsigned int *scoreBackup;
 
     // diagonal scoring active
     bool diagonalScoring;
@@ -207,23 +194,28 @@ protected:
 
     void updateScoreBins(CounterResult *result, size_t elementCount);
     unsigned int scoreSingleSequenceCombined(CounterResult &result);
+    size_t dedupBinOrderedMaxScore(CounterResult *chunk, size_t chunkLen);
+    static size_t flushScoredRange(void *ctx, size_t startIdx, size_t endIdx);
 
-    static unsigned int computeScoreThreshold(unsigned int * scoreSizes, size_t maxHitsPerQuery) {
+    static unsigned int computeScoreThreshold(const unsigned int *scoreSizes, size_t maxHitsPerQuery,
+                                              unsigned int minThr, size_t &aboveCnt) {
         size_t foundHits = 0;
-        size_t scoreThr = 0;
-        for (scoreThr = SCORE_RANGE - 1; scoreThr > 0 ; scoreThr--) {
-            foundHits += scoreSizes[scoreThr];
+        unsigned int scoreThr = minThr;
+        for (size_t s = SCORE_RANGE; s-- > minThr; ) {
+            foundHits += scoreSizes[s];
             if (foundHits >= maxHitsPerQuery) {
+                scoreThr = static_cast<unsigned int>(s);
                 break;
             }
         }
+        aboveCnt = foundHits;
         return scoreThr;
     }
 
     // match sequence against the IndexTable
     size_t match(Sequence *seq, float *compositionBias);
 
-    // extract result from databaseHits
+    // extract result from foundDiagonals
     template <int TYPE>
     std::pair<hit_t *, size_t> getResult(CounterResult * results,
                                          size_t resultSize,
@@ -238,34 +230,16 @@ protected:
                                 CounterResult *writePos, const unsigned int scoreThreshold,
                                 const CounterResult *results, const size_t resultSize);
 
-    std::pair<size_t, unsigned int> rescoreHits(Sequence * querySeq, unsigned int *scoreSizes, CounterResult *results,
+    CounterResult *filterAndSortByScore(CounterResult *src, size_t n, unsigned int thr,
+                                        size_t aboveCnt, CounterResult *spare, size_t spareCap,
+                                        size_t &outCount);
+
+    std::pair<size_t, unsigned int> rescoreHits(Sequence * querySeq, Sequence * querySeqAux, unsigned int *scoreSizes, CounterResult *results,
                                                 size_t resultSize, UngappedAlignment *align, int lowerBoundScore);
 
-#define CacheFriendlyOperations(x)  CacheFriendlyOperations<x> * cachedOperation##x
-    CacheFriendlyOperations(2);
-    CacheFriendlyOperations(4);
-    CacheFriendlyOperations(8);
-    CacheFriendlyOperations(16);
-    CacheFriendlyOperations(32);
-    CacheFriendlyOperations(64);
-    CacheFriendlyOperations(128);
-    CacheFriendlyOperations(256);
-    CacheFriendlyOperations(512);
-    CacheFriendlyOperations(1024);
-    CacheFriendlyOperations(2048);
-#undef CacheFriendlyOperations
-
-    void initDiagonalMatcher(size_t dbsize, size_t maxDbMatches);
-
-    void deleteDiagonalMatcher(unsigned int activeCounter);
-
-    // find duplicates in the diagonal bins
-    size_t findDuplicates(IndexEntryLocal **hitsByIndex, CounterResult *output,
-                          size_t outputSize, unsigned short indexFrom, unsigned short indexTo, bool computeTotalScore);
-
-    size_t mergeElements(CounterResult *foundDiagonals, size_t hitCounter, bool keepHitsWithCounts = false);
-
-    size_t keepMaxScoreElementOnly(CounterResult *foundDiagonals, size_t resultSize);
+    FastHighBitMatcher *diagonalMatcher;
+    std::vector<uint32_t> localSlot;
+    std::vector<unsigned int> localFullScore;
 
     friend class QueryMatcherTaxonomyHook;
 };
@@ -273,6 +247,7 @@ protected:
 class QueryMatcherHook {
 public:
     virtual ~QueryMatcherHook() {};
+    // Implementations must preserve non-decreasing bin order (id >> binShift) of foundDiagonals entries.
     virtual size_t afterDiagonalMatchingHook(QueryMatcher& matcher, size_t resultSize) = 0;
 };
 

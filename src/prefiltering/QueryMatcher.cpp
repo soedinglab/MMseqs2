@@ -4,21 +4,7 @@
 #include "FastSort.h"
 #include "Util.h"
 
-#define FE_1(WHAT, X) WHAT(X)
-#define FE_2(WHAT, X, ...) WHAT(X)FE_1(WHAT, __VA_ARGS__)
-#define FE_3(WHAT, X, ...) WHAT(X)FE_2(WHAT, __VA_ARGS__)
-#define FE_4(WHAT, X, ...) WHAT(X)FE_3(WHAT, __VA_ARGS__)
-#define FE_5(WHAT, X, ...) WHAT(X)FE_4(WHAT, __VA_ARGS__)
-#define FE_6(WHAT, X, ...) WHAT(X)FE_5(WHAT, __VA_ARGS__)
-#define FE_7(WHAT, X, ...) WHAT(X)FE_6(WHAT, __VA_ARGS__)
-#define FE_8(WHAT, X, ...) WHAT(X)FE_7(WHAT, __VA_ARGS__)
-#define FE_9(WHAT, X, ...) WHAT(X)FE_8(WHAT, __VA_ARGS__)
-#define FE_10(WHAT, X, ...) WHAT(X)FE_9(WHAT, __VA_ARGS__)
-#define FE_11(WHAT, X, ...) WHAT(X)FE_10(WHAT, __VA_ARGS__)
-
-#define GET_MACRO(_1,_2,_3,_4,_5,_6,_7,_8,_9,_10,_11,NAME,...) NAME
-#define FOR_EACH(action,...) \
-  GET_MACRO(__VA_ARGS__,FE_11,FE_10,FE_9,FE_8,FE_7,FE_6,FE_5,FE_4,FE_3,FE_2,FE_1)(action,__VA_ARGS__)
+static const size_t INITIAL_FOUND_DIAGONALS_SIZE = 262144u;
 
 QueryMatcher::QueryMatcher(IndexTable *indexTable, SequenceLookup *sequenceLookup,
                            BaseMatrix *kmerSubMat, BaseMatrix *ungappedAlignmentSubMat,
@@ -27,7 +13,7 @@ QueryMatcher::QueryMatcher(IndexTable *indexTable, SequenceLookup *sequenceLooku
                            bool diagonalScoring, unsigned int minDiagScoreThr, bool takeOnlyBestKmer, bool isNucleotide,
                            BaseMatrix *ungappedAlignmentSubMatAux,
                            int targetSeqType)
-        : idx(indexTable->getAlphabetSize(), kmerSize), isNucleotide(isNucleotide), hook(NULL)
+        : peakFoundDiagonals(0), idx(indexTable->getAlphabetSize(), kmerSize), isNucleotide(isNucleotide), hook(NULL)
 {
     this->kmerSubMat = kmerSubMat;
     this->ungappedAlignmentSubMat = ungappedAlignmentSubMat;
@@ -39,32 +25,23 @@ QueryMatcher::QueryMatcher(IndexTable *indexTable, SequenceLookup *sequenceLooku
     this->scaleBiasCorr = aaBiasCorrectionScale;
     this->takeOnlyBestKmer = takeOnlyBestKmer;
     this->stats = new statistics_t();
-    // assure that the whole database can be matched (extreme case)
-    // this array will need 500 MB for 50 Mio. sequences ( dbSize * 2 * 5byte)
     this->dbSize = dbSize;
-    this->foundDiagonalsSize = std::max((size_t)1000000, dbSize);
-    this->maxDbMatches = std::max((size_t)1000000, dbSize) * 2;
+    this->foundDiagonalsSize = INITIAL_FOUND_DIAGONALS_SIZE;
     // we can never find more hits than dbSize
     this->maxHitsPerQuery = std::min(maxHitsPerQuery, dbSize);
-    this->resList = (hit_t *) mem_align(ALIGN_INT, maxHitsPerQuery * sizeof(hit_t) );
-    this->databaseHits = new(std::nothrow) IndexEntryLocal[maxDbMatches];
-    Util::checkAllocation(databaseHits, "Can not allocate databaseHits memory in QueryMatcher");
-    this->foundDiagonals = (CounterResult*)calloc(foundDiagonalsSize, sizeof(CounterResult));
+    this->resList = (hit_t *) mem_align(ALIGN_INT, std::max<size_t>(1u, this->maxHitsPerQuery) * sizeof(hit_t));
+    this->diagonalMatcher = new FastHighBitMatcher(dbSize, !diagonalScoring);
+    this->foundDiagonals = (CounterResult *)malloc(foundDiagonalsSize * sizeof(CounterResult));
     Util::checkAllocation(foundDiagonals, "Can not allocate foundDiagonals memory in QueryMatcher");
-    this->lastSequenceHit = this->databaseHits + maxDbMatches;
-    this->indexPointer = new(std::nothrow) IndexEntryLocal*[maxSeqLen + 1];
-    Util::checkAllocation(indexPointer, "Can not allocate indexPointer memory in QueryMatcher");
     this->diagonalScoring = diagonalScoring;
     this->minDiagScoreThr = minDiagScoreThr;
     // data for histogram of score distribution
     this->scoreSizes = new unsigned int[SCORE_RANGE];
     memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
-    // this array will need 128 * (maxDbMatches / 128) * 5byte ~ 500MB for 50 Mio. Sequences
-    initDiagonalMatcher(dbSize, maxDbMatches);
-//    this->diagonalMatcher = new CacheFriendlyOperations(dbSize, maxDbMatches / 128 );
     // needed for p-value calc.
     ungappedAlignment = NULL;
     ungappedAlignmentAux = NULL;
+    queryHasAux = false;
     if (diagonalScoring) {
         // Look up remap tables from the Sequence registry (registered by downstream projects e.g. Foldseek)
         const Sequence::SeqAuxInfo *auxInfo = Sequence::getAuxInfo(targetSeqType);
@@ -75,22 +52,17 @@ QueryMatcher::QueryMatcher(IndexTable *indexTable, SequenceLookup *sequenceLooku
         if (ungappedAlignmentSubMatAux != NULL && auxRemap != NULL) {
             ungappedAlignmentAux = new UngappedAlignment(maxSeqLen, ungappedAlignmentSubMatAux, sequenceLookup, auxRemap);
         }
+        localSlot.assign(static_cast<size_t>(1u) << diagonalMatcher->getBinShift(), 0);
     }
     compositionBias = new float[maxSeqLen];
-    scoreBackup = (ungappedAlignmentAux != NULL) ? new unsigned int[foundDiagonalsSize] : NULL;
 }
 
 QueryMatcher::~QueryMatcher(){
-    deleteDiagonalMatcher(activeCounter);
     free(resList);
     delete[] scoreSizes;
-    delete[] databaseHits;
-    delete[] indexPointer;
+    delete diagonalMatcher;
     free(foundDiagonals);
     delete[] compositionBias;
-    if (scoreBackup != NULL) {
-        delete[] scoreBackup;
-    }
     if(ungappedAlignment != NULL){
         delete ungappedAlignment;
     }
@@ -101,7 +73,7 @@ QueryMatcher::~QueryMatcher(){
     delete kmerGenerator;
 }
 
-std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId identityId, bool isNucleotide) {
+std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId identityId, bool isNucleotide, Sequence *querySeqAux) {
     querySeq->resetCurrPos();
 //    std::cout << "Id: " << querySeq->getId() << std::endl;
     memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
@@ -116,151 +88,65 @@ std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId
     } else {
         memset(compositionBias, 0, sizeof(float) * querySeq->L);
     }
+    queryHasAux = ungappedAlignmentAux != NULL && (querySeqAux != NULL || querySeq->numSequenceAux != NULL);
+    this->isNucleotide = isNucleotide;
     if(diagonalScoring == true){
         ungappedAlignment->createProfile(querySeq, compositionBias);
-        if (ungappedAlignmentAux != NULL && querySeq->numSequenceAux != NULL) {
-            ungappedAlignmentAux->createProfile(querySeq, NULL, querySeq->numSequenceAux);
+        if (queryHasAux) {
+            if (querySeqAux != NULL) {
+                ungappedAlignmentAux->createProfile(querySeqAux, NULL, NULL);
+            } else {
+                ungappedAlignmentAux->createProfile(querySeq, NULL, querySeq->numSequenceAux);
+            }
         }
     }
+    peakFoundDiagonals = 0;
     size_t resultSize = match(querySeq, compositionBias);
-    if (hook != NULL) {
-        resultSize = hook->afterDiagonalMatchingHook(*this, resultSize);
-    }
     std::pair<hit_t *, size_t> queryResult;
     if (diagonalScoring) {
-        // write diagonal scores in count value
-        ungappedAlignment->align(foundDiagonals, resultSize);
-        if (ungappedAlignmentAux != NULL && querySeq->numSequenceAux != NULL) {
-            for (size_t i = 0; i < resultSize; i++) {
-                scoreBackup[i] = foundDiagonals[i].count;
-                foundDiagonals[i].count = 0;
-            }
-            ungappedAlignmentAux->align(foundDiagonals, resultSize);
-            for (size_t i = 0; i < resultSize; i++) {
-                unsigned int combined = static_cast<unsigned int>(foundDiagonals[i].count) + scoreBackup[i];
-                foundDiagonals[i].count = static_cast<unsigned char>(std::min(combined, 255u));
-            }
-        }
-        memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
-        CounterResult * resultReadPos  = foundDiagonals;
-        CounterResult * resultWritePos = foundDiagonals + resultSize;
-        const bool canBeSorted = (resultSize < (foundDiagonalsSize / 2));
-        if (isNucleotide && canBeSorted) {
-            updateScoreBins(resultReadPos, resultSize);
-            //TODO can crash
-            size_t elementsCntAboveMinDiagonalThr = radixSortByScoreSize(scoreSizes, resultWritePos,
-                                                                         minDiagScoreThr, resultReadPos, resultSize);
-            std::swap(resultReadPos, resultWritePos);
-            size_t len;
-            // only sort the 255 bucket
-            for (len = 0; len < elementsCntAboveMinDiagonalThr
-                          && resultReadPos[len].count >= (UCHAR_MAX - ungappedAlignment->getQueryBias()); len++) { ;
-            }
-            SORT_SERIAL(resultReadPos, resultReadPos + len, CounterResult::sortById);
-            DBLocalId prevId = DB_LOCAL_ID_INVALID;//(foundDiagonals + resultSize)[0].id;
-            size_t max = 0;
-            size_t firstPos = 0;
-            for (size_t i = 0; i < len; i++) {
-                if (prevId == resultReadPos[i].id) {
-                    unsigned int newScore = scoreSingleSequenceCombined(resultReadPos[i]);
-                    if (newScore > max) {
-                        max = newScore;
-                        resultReadPos[firstPos].diagonal = resultReadPos[i].diagonal;
-                    }
-                } else {
-                    max = i+1<len && resultReadPos[i+1].id == resultReadPos[i].id ? \
-                           scoreSingleSequenceCombined(resultReadPos[i]) : 0 ;
-                    firstPos = i;
+        size_t aboveCnt = 0;
+        unsigned int diagonalThr = computeScoreThreshold(scoreSizes, this->maxHitsPerQuery, minDiagScoreThr, aboveCnt);
+        unsigned int maxDiagonalScoreThr = (UCHAR_MAX - ungappedAlignment->getQueryBias());
+        if (diagonalThr >= maxDiagonalScoreThr) {
+            size_t filteredSize = 0;
+            for (size_t i = 0; i < resultSize; ++i) {
+                if (foundDiagonals[i].count >= diagonalThr) {
+                    foundDiagonals[filteredSize++] = foundDiagonals[i];
                 }
-                prevId = resultReadPos[i].id;
             }
-            resultSize = keepMaxScoreElementOnly(resultReadPos, elementsCntAboveMinDiagonalThr);
             memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
-        }else{
-            resultSize = keepMaxScoreElementOnly(resultReadPos, resultSize);
-            resultWritePos = foundDiagonals + resultSize;
+            std::pair<size_t, unsigned int> rescoreResult = rescoreHits(
+                    querySeq, querySeqAux, scoreSizes, foundDiagonals, filteredSize,
+                    ungappedAlignment, maxDiagonalScoreThr);
+            size_t newResultSize = rescoreResult.first;
+            size_t sortedCount = 0;
+            CounterResult *sorted = filterAndSortByScore(
+                    foundDiagonals, newResultSize, 0, newResultSize,
+                    foundDiagonals + newResultSize, foundDiagonalsSize - newResultSize, sortedCount);
+            queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(
+                    sorted, sortedCount, identityId, 0, ungappedAlignment, rescoreResult.second);
+        } else {
+            size_t sortedCount = 0;
+            CounterResult *sorted = filterAndSortByScore(
+                    foundDiagonals, resultSize, diagonalThr, aboveCnt,
+                    foundDiagonals + resultSize, foundDiagonalsSize - resultSize, sortedCount);
+            queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(
+                    sorted, sortedCount, identityId, diagonalThr, ungappedAlignment, false);
         }
-
-        updateScoreBins(resultReadPos, resultSize);
-        unsigned int diagonalThr = computeScoreThreshold(scoreSizes, this->maxHitsPerQuery);
-        diagonalThr = std::max(minDiagScoreThr, diagonalThr);
-
-        // sort to not lose highest scoring hits if > 150.000 hits are searched
-        if(resultSize < foundDiagonalsSize / 2){
-            unsigned int maxDiagonalScoreThr = (UCHAR_MAX - ungappedAlignment->getQueryBias());
-            bool scoreIsTruncated = (diagonalThr >= maxDiagonalScoreThr) ? true : false;
-            size_t elementsCntAboveDiagonalThr = radixSortByScoreSize(scoreSizes, resultWritePos, diagonalThr, resultReadPos, resultSize);
-            std::swap(resultReadPos, resultWritePos);
-            if (scoreIsTruncated == true) {
-                memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
-                std::pair<size_t, unsigned int> rescoreResult = rescoreHits(querySeq, scoreSizes, resultReadPos, elementsCntAboveDiagonalThr, ungappedAlignment, maxDiagonalScoreThr);
-                size_t newResultSize = rescoreResult.first;
-                unsigned int maxSelfScoreMinusDiag = rescoreResult.second;
-                elementsCntAboveDiagonalThr = radixSortByScoreSize(scoreSizes, resultWritePos, 0, resultReadPos, newResultSize);
-                std::swap(resultReadPos, resultWritePos);
-                queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(resultReadPos, elementsCntAboveDiagonalThr, identityId, 0, ungappedAlignment, maxSelfScoreMinusDiag);
-            }else{
-                queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(resultReadPos, elementsCntAboveDiagonalThr, identityId, diagonalThr, ungappedAlignment, false);
-            }
-        }else{
-            unsigned int maxDiagonalScoreThr = (UCHAR_MAX - ungappedAlignment->getQueryBias());
-            bool scoreIsTruncated = (diagonalThr >= maxDiagonalScoreThr);
-            size_t availableSpace = foundDiagonalsSize - (resultReadPos - foundDiagonals);
-
-            if (scoreIsTruncated) {
-                // Filter in-place to only truncated-score hits
-                size_t filteredSize = 0;
-                for (size_t i = 0; i < resultSize; i++) {
-                    if (resultReadPos[i].count >= maxDiagonalScoreThr) {
-                        resultReadPos[filteredSize] = resultReadPos[i];
-                        filteredSize++;
-                    }
-                }
-                memset(scoreSizes, 0, SCORE_RANGE * sizeof(unsigned int));
-                std::pair<size_t, unsigned int> rescoreResult = rescoreHits(querySeq, scoreSizes, resultReadPos, filteredSize, ungappedAlignment, maxDiagonalScoreThr);
-                size_t newResultSize = rescoreResult.first;
-                unsigned int maxSelfScoreMinusDiag = rescoreResult.second;
-                size_t elementsCntAboveDiagonalThr;
-                if (filteredSize * 2 <= availableSpace) {
-                    // Room for the second buffer, radix sort the rescored hits
-                    resultWritePos = resultReadPos + filteredSize;
-                    elementsCntAboveDiagonalThr = radixSortByScoreSize(scoreSizes, resultWritePos, 0, resultReadPos, newResultSize);
-                    std::swap(resultReadPos, resultWritePos);
-                } else {
-                    // Too many truncated hits to double buffer, sort in-place instead
-                    SORT_SERIAL(resultReadPos, resultReadPos + newResultSize, CounterResult::sortScore);
-                    elementsCntAboveDiagonalThr = newResultSize;
-                }
-                queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(resultReadPos, elementsCntAboveDiagonalThr, identityId, 0, ungappedAlignment, maxSelfScoreMinusDiag);
-            } else {
-                size_t resultPos = 0;
-                for (size_t i = 0; i < resultSize; i++) {
-                    resultReadPos[resultPos].id = resultReadPos[i].id;
-                    resultReadPos[resultPos].diagonal = resultReadPos[i].diagonal;
-                    resultReadPos[resultPos].count = resultReadPos[i].count;
-                    resultPos += (resultReadPos[i].count >= diagonalThr);
-                }
-                SORT_SERIAL(resultReadPos, resultReadPos + resultPos, CounterResult::sortScore);
-                queryResult = getResult<UNGAPPED_DIAGONAL_SCORE>(resultReadPos, resultPos, identityId, diagonalThr, ungappedAlignment, false);
-            }
+    } else {
+        peakFoundDiagonals = resultSize;
+        if (hook != NULL) {
+            resultSize = hook->afterDiagonalMatchingHook(*this, resultSize);
         }
-    }else{
-        unsigned int thr = computeScoreThreshold(scoreSizes, this->maxHitsPerQuery);
-        thr = std::max(minDiagScoreThr, thr);
-        if(resultSize < foundDiagonalsSize / 2) {
-            int elementsCntAboveDiagonalThr = radixSortByScoreSize(scoreSizes, foundDiagonals + resultSize, thr, foundDiagonals, resultSize);
-            queryResult = getResult<KMER_SCORE>(foundDiagonals + resultSize, elementsCntAboveDiagonalThr, identityId, thr, ungappedAlignment, false);
-        }else{
-            size_t resultPos = 0;
-            for (size_t i = 0; i < resultSize; i++) {
-                foundDiagonals[resultPos].id = foundDiagonals[i].id;
-                foundDiagonals[resultPos].diagonal = foundDiagonals[i].diagonal;
-                foundDiagonals[resultPos].count = foundDiagonals[i].count;
-                resultPos += (foundDiagonals[i].count >= thr);
-            }
-            SORT_SERIAL(foundDiagonals, foundDiagonals + resultPos, CounterResult::sortScore);
-            queryResult = getResult<KMER_SCORE>(foundDiagonals, resultPos, identityId, thr, ungappedAlignment, false);
-        }
+        updateScoreBins(foundDiagonals, resultSize);
+        stats->doubleMatches = getDoubleDiagonalMatches();
+        size_t aboveCnt = 0;
+        unsigned int thr = computeScoreThreshold(scoreSizes, this->maxHitsPerQuery, minDiagScoreThr, aboveCnt);
+        size_t sortedCount = 0;
+        CounterResult *sorted = filterAndSortByScore(
+                foundDiagonals, resultSize, thr, aboveCnt,
+                foundDiagonals + resultSize, foundDiagonalsSize - resultSize, sortedCount);
+        queryResult = getResult<KMER_SCORE>(sorted, sortedCount, identityId, thr, ungappedAlignment, false);
     }
     if(queryResult.second > 1){
         if (identityId != DB_LOCAL_ID_INVALID){
@@ -269,21 +155,24 @@ std::pair<hit_t*, size_t> QueryMatcher::matchQuery(Sequence *querySeq, DBLocalId
             SORT_SERIAL(resList, resList + queryResult.second, hit_t::compareHitsByScoreAndId);
         }
     }
+    if (foundDiagonalsSize > ((size_t)1 << 23) && peakFoundDiagonals <= INITIAL_FOUND_DIAGONALS_SIZE) {
+        CounterResult *shrunk = (CounterResult *)malloc(INITIAL_FOUND_DIAGONALS_SIZE * sizeof(CounterResult));
+        if (shrunk != NULL) {
+            free(foundDiagonals);
+            foundDiagonals = shrunk;
+            foundDiagonalsSize = INITIAL_FOUND_DIAGONALS_SIZE;
+        }
+    }
     return queryResult;
 }
 
 size_t QueryMatcher::match(Sequence *seq, float *compositionBias) {
-    // go through the query sequence
+    enum { OFF_PF = 64, PREFETCH_LOCALITY = 2 };
     size_t kmerListLen = 0;
     size_t numMatches = 0;
-    size_t overflowNumMatches = 0;
-    size_t overflowHitCount = 0;
-    //size_t pos = 0;
-    stats->diagonalOverflow = false;
-    IndexEntryLocal* sequenceHits = databaseHits;
-    size_t seqListSize;
-    unsigned short indexStart = 0;
-    unsigned short indexTo = 0;
+    const size_t * __restrict offsets = indexTable->getOffsets();
+    const IndexEntryLocal * __restrict baseEntries = indexTable->getEntries();
+    FastHighBitMatcher *matcher = this->diagonalMatcher;
     while (seq->hasNextKmer()) {
         const unsigned char *kmer = seq->nextKmer();
         const unsigned char *pos = seq->getAAPosInSpacedPattern();
@@ -294,8 +183,6 @@ size_t QueryMatcher::match(Sequence *seq, float *compositionBias) {
             biasCorrection += compositionBias[current_i + static_cast<short>(pos[i])];
         }
         if (seq->kmerContainsX()) {
-            indexTo = current_i;
-            indexPointer[current_i] = sequenceHits;
             continue;
         }
         // round bias to next higher or lower value
@@ -317,92 +204,36 @@ size_t QueryMatcher::match(Sequence *seq, float *compositionBias) {
             kmerElementSize = kmerList.second;
             index = kmerList.first;
         }
-        //std::cout << kmer << std::endl;
-        indexPointer[current_i] = sequenceHits;
-        // match the index table
-
-        //idx.printKmer(kmerList.index[0], kmerSize, m->num2aa);
-        //std::cout << "\t" << kmerMatchScore << std::endl;
         kmerListLen += kmerElementSize;
 
-        for (unsigned int kmerPos = 0; kmerPos < kmerElementSize; kmerPos++) {
-            const IndexEntryLocal *entries = indexTable->getDBSeqList(index[kmerPos], &seqListSize);
-            // DEBUG
-            //std::cout << seq->getDbKey() << std::endl;
-            //idx.printKmer(index[kmerPos], kmerSize, kmerSubMat->num2aa);
-            //std::cout << "\t" << current_i << "\t"<< index[kmerPos] << std::endl;
-//            for (size_t i = 0; i < seqListSize; i++) {
-//                if(23865 == entries[i].seqId ){
-//                    char diag = entries[i].position_j - current_i;
-//                    std::cout << "(" << entries[i].seqId << " " << (int) diag << ")\t";
-//                }
-//            }
-            //std::cout << std::endl;
-
-            // detected overflow while matching
-            if ((sequenceHits + seqListSize) >= lastSequenceHit) {
-                stats->diagonalOverflow = true;
-                // last pointer
-                indexPointer[current_i + 1] = sequenceHits;
-                //std::cout << "Overflow in i=" << indexStart << std::endl;
-                const size_t hitCount = findDuplicates(indexPointer,
-                                                       foundDiagonals + overflowHitCount,
-                                                       foundDiagonalsSize - overflowHitCount,
-                                                       indexStart, current_i, (diagonalScoring == false));
-                // this happens only if we have two overflows in a row
-                if (overflowHitCount != 0) {
-                    if(diagonalScoring == true){
-                        overflowHitCount = mergeElements(foundDiagonals, hitCount + overflowHitCount, true);
-                        // align the new diaognals
-                        ungappedAlignment->align(foundDiagonals, overflowHitCount);
-                        // We keep only the maximal diagonal scoring hit, so the max number of hits is DBsize
-                        overflowHitCount = keepMaxScoreElementOnly(foundDiagonals, overflowHitCount);
-                    } else {
-                        // in case of scoring we just sum up in mergeElements, so the max number of hits is DBsize
-                        // merge lists, hitCount is max. dbSize so there can be no overflow in mergeElements
-                        overflowHitCount = mergeElements(foundDiagonals, hitCount + overflowHitCount);
-                    }
-                } else {
-                    overflowHitCount = hitCount;
-                }
-                // reset pointer position
-                sequenceHits = databaseHits;
-                indexPointer[current_i] = sequenceHits;
-                indexStart = current_i;
-                overflowNumMatches += numMatches;
-                numMatches = 0;
-                // TODO might delete this?
-                if ((sequenceHits + seqListSize) >= lastSequenceHit){
-                    goto outer;
-                }
+        const size_t primeOff = std::min<size_t>(kmerElementSize, OFF_PF);
+        for (size_t p = 0; p < primeOff; ++p) {
+            __builtin_prefetch(offsets + index[p], 0, PREFETCH_LOCALITY);
+        }
+        for (size_t kmerPos = 0; kmerPos < kmerElementSize; ++kmerPos) {
+            if (LIKELY(kmerPos + OFF_PF < kmerElementSize)) {
+                __builtin_prefetch(offsets + index[kmerPos + OFF_PF], 0, PREFETCH_LOCALITY);
             }
-            memcpy(sequenceHits, entries, sizeof(IndexEntryLocal) * seqListSize);
-            sequenceHits += seqListSize;
-            numMatches += seqListSize;
-        }
-        indexTo = current_i;
-    }
-    outer:
-    indexPointer[indexTo + 1] = databaseHits + numMatches;
-    // fill the output
-    size_t hitCount = 0;
-    if(numMatches > 0){
-        hitCount = findDuplicates(indexPointer, foundDiagonals + overflowHitCount,
-                                     foundDiagonalsSize - overflowHitCount, indexStart, indexTo, (diagonalScoring == false));
-        if (overflowHitCount != 0) {
-            // overflow occurred
-            hitCount = mergeElements(foundDiagonals, overflowHitCount + hitCount);
+            const size_t k = index[kmerPos];
+            const size_t off = offsets[k];
+            const size_t len = offsets[k + 1] - off;
+            if (len == 0) {
+                continue;
+            }
+            numMatches += len;
+            matcher->hashIndexEntry(current_i, baseEntries + off, len);
         }
     }
+    const size_t hitCount = (numMatches > 0)
+        ? matcher->findDuplicates(foundDiagonals, foundDiagonalsSize,
+                                  std::max<size_t>(1000000u, dbSize),
+                                  diagonalScoring ? &QueryMatcher::flushScoredRange : NULL, this)
+        : 0;
+    stats->diagonalOverflow = false;
     stats->doubleMatches = 0;
-    if (diagonalScoring == false) {
-        // remove double entries
-        updateScoreBins(foundDiagonals, hitCount);
-        stats->doubleMatches = getDoubleDiagonalMatches();
-    }
     stats->kmersPerPos = ((double)kmerListLen/(double)seq->L);
     stats->querySeqLen = seq->L;
-    stats->dbMatches   = overflowNumMatches + numMatches;
+    stats->dbMatches = numMatches;
 
     return hitCount;
 }
@@ -422,9 +253,113 @@ void QueryMatcher::updateScoreBins(CounterResult *result, size_t elementCount) {
     }
 }
 
+size_t QueryMatcher::flushScoredRange(void *ctx, size_t startIdx, size_t endIdx) {
+    QueryMatcher *self = (QueryMatcher *)ctx;
+    if (endIdx > self->peakFoundDiagonals) {
+        self->peakFoundDiagonals = endIdx;
+    }
+    size_t chunkLen = endIdx - startIdx;
+    CounterResult *chunk = self->foundDiagonals + startIdx;
+    if (self->hook != NULL) {
+        // Rebase foundDiagonals onto the current bin span to preserve the public hook signature.
+        CounterResult *saved = self->foundDiagonals;
+        self->foundDiagonals = chunk;
+        chunkLen = self->hook->afterDiagonalMatchingHook(*self, chunkLen);
+        self->foundDiagonals = saved;
+        if (chunkLen == 0) {
+            return startIdx;
+        }
+    }
+    self->ungappedAlignment->align(chunk, chunkLen);
+    if (self->queryHasAux) {
+        for (size_t i = 0; i < chunkLen; i++) {
+            chunk[i].auxCount = chunk[i].count;
+            chunk[i].count = 0;
+        }
+        self->ungappedAlignmentAux->align(chunk, chunkLen);
+        for (size_t i = 0; i < chunkLen; i++) {
+            unsigned int combined = (unsigned int)chunk[i].count + chunk[i].auxCount;
+            chunk[i].count = (unsigned char)std::min(combined, 255u);
+        }
+    }
+    return startIdx + self->dedupBinOrderedMaxScore(chunk, chunkLen);
+}
+
+static inline void flushScoreBin(
+        const CounterResult * __restrict chunk, size_t start, size_t end,
+        uint32_t * __restrict slot, uint32_t localMask, unsigned int * __restrict scoreSizes,
+        unsigned int * __restrict fullScore, bool &hasSatCache) {
+    if (UNLIKELY(hasSatCache)) {
+        for (size_t k = start; k < end; ++k) {
+            const uint32_t localId = chunk[k].id & localMask;
+            slot[localId] = 0;
+            fullScore[localId] = 0;
+            scoreSizes[chunk[k].count]++;
+        }
+        hasSatCache = false;
+        return;
+    }
+    for (size_t k = start; k < end; ++k) {
+        slot[chunk[k].id & localMask] = 0;
+        scoreSizes[chunk[k].count]++;
+    }
+}
+
+size_t QueryMatcher::dedupBinOrderedMaxScore(CounterResult *chunk, size_t chunkLen) {
+    uint32_t * __restrict slot = localSlot.data();
+    unsigned int * __restrict fullScore = localFullScore.data();
+    unsigned int * __restrict scores = scoreSizes;
+    const unsigned int binShift = diagonalMatcher->getBinShift();
+    const uint32_t localMask = ((uint32_t)1 << binShift) - 1u;
+    const unsigned int satThr = UCHAR_MAX - ungappedAlignment->getQueryBias();
+    const unsigned int minThr = minDiagScoreThr;
+    size_t outIdx = 0;
+    size_t binOutStart = 0;
+    uint32_t curBin = UINT32_MAX;
+    bool binHasSatCache = false;
+    for (size_t i = 0; i < chunkLen; ++i) {
+        CounterResult cur = chunk[i];
+        if (cur.count < minThr) {
+            continue;
+        }
+        const uint32_t bin = cur.id >> binShift;
+        if (UNLIKELY(bin != curBin)) {
+            flushScoreBin(chunk, binOutStart, outIdx, slot, localMask, scores, fullScore, binHasSatCache);
+            binOutStart = outIdx;
+            curBin = bin;
+        }
+        const uint32_t localId = cur.id & localMask;
+        const uint32_t prevSlot = slot[localId];
+        if (LIKELY(prevSlot == 0)) {
+            slot[localId] = (uint32_t)((outIdx - binOutStart) + 1u);
+            chunk[outIdx++] = cur;
+        } else {
+            CounterResult &best = chunk[binOutStart + (prevSlot - 1u)];
+            bool better = (cur.count > best.count) || (cur.count == best.count && cur.diagonal < best.diagonal);
+            if (UNLIKELY(best.count >= satThr && cur.count >= satThr)) {
+                if (UNLIKELY(fullScore == NULL)) {
+                    localFullScore.assign(localSlot.size(), 0);
+                    fullScore = localFullScore.data();
+                }
+                const unsigned int cached = fullScore[localId];
+                const unsigned int bestFull = (cached != 0) ? (cached - 1u) : scoreSingleSequenceCombined(best);
+                const unsigned int curFull = scoreSingleSequenceCombined(cur);
+                better = (curFull > bestFull) || (curFull == bestFull && better);
+                fullScore[localId] = (better ? curFull : bestFull) + 1u;
+                binHasSatCache = true;
+            }
+            if (better) {
+                best = cur;
+            }
+        }
+    }
+    flushScoreBin(chunk, binOutStart, outIdx, slot, localMask, scores, fullScore, binHasSatCache);
+    return outIdx;
+}
+
 unsigned int QueryMatcher::scoreSingleSequenceCombined(CounterResult &result) {
     unsigned int score = ungappedAlignment->scoreSingelSequenceByCounterResult(result);
-    if (ungappedAlignmentAux != NULL) {
+    if (queryHasAux) {
         score += ungappedAlignmentAux->scoreSingelSequenceByCounterResult(result);
     }
     return score;
@@ -489,117 +424,62 @@ std::pair<hit_t*, size_t> QueryMatcher::getResult(CounterResult * results,
     return std::make_pair(resList, currentHits);
 }
 
-void QueryMatcher::initDiagonalMatcher(size_t dbsize, size_t maxDbMatches) {
-    uint64_t l2CacheSize = Util::getL2CacheSize();
-#define INIT(x) cachedOperation##x = new CacheFriendlyOperations<x>(dbsize, maxDbMatches/x); \
-                activeCounter = x;
-    if(dbsize/2 < l2CacheSize){
-        INIT(2)
-    }else if(dbsize/4 < l2CacheSize){
-        INIT(4)
-    }else if(dbsize/8 < l2CacheSize){
-        INIT(8)
-    }else if(dbsize/16 < l2CacheSize){
-        INIT(16)
-    }else if(dbsize/32 < l2CacheSize){
-        INIT(32)
-    }else if(dbsize/64 < l2CacheSize){
-        INIT(64)
-    }else if(dbsize/128 < l2CacheSize){
-        INIT(128)
-    }else if(dbsize/256 < l2CacheSize){
-        INIT(256)
-    }else if(dbsize/512 < l2CacheSize){
-        INIT(512)
-    }else if(dbsize/1024 < l2CacheSize){
-        INIT(1024)
-    }else {
-        INIT(2048)
-    }
-#undef INIT
-}
-
-void QueryMatcher::deleteDiagonalMatcher(unsigned int activeCounter){
-#define DELETE_CASE(x) case x: delete cachedOperation##x; break;
-    switch (activeCounter){
-        FOR_EACH(DELETE_CASE,2,4,8,16,32,64,128,256,512,1024,2048)
-    }
-#undef DELETE_CASE
-}
-
-size_t QueryMatcher::findDuplicates(IndexEntryLocal **hitsByIndex,
-                                    CounterResult *output, size_t outputSize,
-                                    unsigned short indexFrom, unsigned short indexTo,
-                                    bool computeTotalScore) {
-    size_t localResultSize = 0;
-#define COUNT_CASE(x) case x: localResultSize += cachedOperation##x->findDuplicates(hitsByIndex, output, outputSize, indexFrom, indexTo, computeTotalScore); break;
-    switch (activeCounter){
-        FOR_EACH(COUNT_CASE,2,4,8,16,32,64,128,256,512,1024,2048)
-    }
-#undef COUNT_CASE
-    return localResultSize;
-}
-
-size_t QueryMatcher::mergeElements(CounterResult *foundDiagonals, size_t hitCounter, bool keepScoredHits) {
-    size_t overflowHitCount = 0;
-#define MERGE_CASE(x) \
-    case x: overflowHitCount = diagonalScoring ? \
-                               cachedOperation##x->mergeElementsByDiagonal(foundDiagonals,hitCounter, keepScoredHits) : \
-                               cachedOperation##x->mergeElementsByScore(foundDiagonals,hitCounter); \
-    break;
-
-    switch (activeCounter){
-        FOR_EACH(MERGE_CASE,2,4,8,16,32,64,128,256,512,1024,2048)
-    }
-#undef MERGE_CASE
-    return overflowHitCount;
-}
-
-size_t QueryMatcher::keepMaxScoreElementOnly(CounterResult *foundDiagonals, size_t resultSize) {
-    size_t retSize = 0;
-#define MAX_CASE(x) case x: retSize = cachedOperation##x->keepMaxScoreElementOnly(foundDiagonals, resultSize); break;
-    switch (activeCounter){
-        FOR_EACH(MAX_CASE,2,4,8,16,32,64,128,256,512,1024,2048)
-    }
-#undef MAX_CASE
-    return retSize;
-}
-
 size_t QueryMatcher::radixSortByScoreSize(const unsigned int * scoreSizes,
                                           CounterResult *writePos,
                                           const unsigned int scoreThreshold,
                                           const CounterResult *results,
                                           const size_t resultSize) {
-    CounterResult * ptr[SCORE_RANGE];
-    ptr[0] = writePos+resultSize;
-    CounterResult * ptr_prev=ptr[0];
-    for(unsigned int i = 0; i < SCORE_RANGE; i++){
-        ptr[i] = ptr_prev - scoreSizes[i];
-        ptr_prev = ptr[i];
+    if (scoreThreshold >= SCORE_RANGE || resultSize == 0) {
+        return 0;
     }
-    size_t aboveThresholdCnt = 0;
+    CounterResult * ptr[SCORE_RANGE];
+    CounterResult * p = writePos;
+    for (size_t i = SCORE_RANGE; i-- > scoreThreshold; ) {
+        ptr[i] = p;
+        p += scoreSizes[i];
+    }
     for (size_t i = 0; i < resultSize; i++) {
         const unsigned int scoreCurr = results[i].count;
-        if(scoreCurr >= scoreThreshold) {
-            aboveThresholdCnt++;
-            CounterResult*res = ptr[scoreCurr];
-            res->id = results[i].id;
-            res->count = results[i].count;
-            res->diagonal = results[i].diagonal;
-            ptr[scoreCurr]++;
+        if (scoreCurr >= scoreThreshold) {
+            *ptr[scoreCurr]++ = results[i];
         }
     }
-    return aboveThresholdCnt;
+    return static_cast<size_t>(p - writePos);
 }
 
-std::pair<size_t, unsigned int> QueryMatcher::rescoreHits(Sequence * querySeq, unsigned int * scoreSizes, CounterResult *results,
+CounterResult *QueryMatcher::filterAndSortByScore(CounterResult *src, size_t n, unsigned int thr,
+                                                  size_t aboveCnt, CounterResult *spare, size_t spareCap,
+                                                  size_t &outCount) {
+    if (aboveCnt <= spareCap) {
+        outCount = radixSortByScoreSize(scoreSizes, spare, thr, src, n);
+        return spare;
+    }
+    size_t kept = n;
+    if (thr > 0) {
+        kept = 0;
+        for (size_t i = 0; i < n; ++i) {
+            src[kept] = src[i];
+            kept += (src[i].count >= thr);
+        }
+    }
+    SORT_SERIAL(src, src + kept, CounterResult::sortScore);
+    outCount = kept;
+    return src;
+}
+
+std::pair<size_t, unsigned int> QueryMatcher::rescoreHits(Sequence * querySeq, Sequence * querySeqAux, unsigned int * scoreSizes, CounterResult *results,
                                                           size_t resultSize, UngappedAlignment *align, int lowerBoundScore) {
     size_t elements = 0;
     const unsigned char * query = querySeq->numSequence;
     int maxSelfScore = align->scoreSingleSequence(std::make_pair(query, querySeq->L), 0,0);
-    if (ungappedAlignmentAux != NULL && querySeq->numSequenceAux != NULL) {
-        const unsigned char *queryAux = querySeq->numSequenceAux;
-        maxSelfScore += ungappedAlignmentAux->scoreSingleSequence(std::make_pair(queryAux, querySeq->L), 0, 0);
+    if (ungappedAlignmentAux != NULL) {
+        if (querySeqAux != NULL) {
+            maxSelfScore += ungappedAlignmentAux->scoreSingleSequence(
+                    std::make_pair(querySeqAux->numSequence, (unsigned int)querySeqAux->L), 0, 0);
+        } else if (querySeq->numSequenceAux != NULL) {
+            const unsigned char *queryAux = querySeq->numSequenceAux;
+            maxSelfScore += ungappedAlignmentAux->scoreSingleSequence(std::make_pair(queryAux, querySeq->L), 0, 0);
+        }
     }
 
     maxSelfScore = (maxSelfScore-lowerBoundScore);
@@ -623,17 +503,3 @@ template std::pair<hit_t *, size_t>  QueryMatcher::getResult<0>(CounterResult * 
 template std::pair<hit_t *, size_t>  QueryMatcher::getResult<1>(CounterResult * results, size_t resultSize,
                                                                 const DBLocalId id, const unsigned short thr,
                                                                 UngappedAlignment * align, const int rescaleScore);
-
-#undef FOR_EACH
-#undef GET_MACRO
-#undef FE_11
-#undef FE_10
-#undef FE_9
-#undef FE_8
-#undef FE_7
-#undef FE_6
-#undef FE_5
-#undef FE_4
-#undef FE_3
-#undef FE_2
-#undef FE_1

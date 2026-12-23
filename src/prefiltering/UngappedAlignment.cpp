@@ -1,733 +1,657 @@
 //
 // Created by mad on 12/15/15.
+//
 
 #include "simd.h"
+#include "FastSort.h"
 #include "UngappedAlignment.h"
 
-// Bin size of the diagonal scoring. It follows the vector width, so it cannot live in the
-// header any more (that would pull simd.h into every includer of UngappedAlignment.h).
-#ifdef AVX512
-static const unsigned int DIAGONALBINSIZE = 16;
-#elif defined(AVX2)
-static const unsigned int DIAGONALBINSIZE = 8;
+#include <algorithm>
+#include <cstring>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define UNGAPPED_ALWAYS_INLINE __attribute__((always_inline))
+#define UNGAPPED_COLD __attribute__((noinline, cold))
 #else
-static const unsigned int DIAGONALBINSIZE = 4;
+#define UNGAPPED_ALWAYS_INLINE
+#define UNGAPPED_COLD
 #endif
 
-
-static void extractScores(unsigned int *score_arr, simd_int score) {
-#ifdef AVX512
-    // AVX512 has no 32-bit extract, so take the 256-bit half first
-    #define EXTRACT_AVX(i) score_arr[i] = _mm256_extract_epi32(_mm512_extracti64x4_epi64(score, i <= 7 ? 0 : 1), i <= 7 ? i : i - 8)
-    EXTRACT_AVX(0);  EXTRACT_AVX(1);  EXTRACT_AVX(2);  EXTRACT_AVX(3);
-    EXTRACT_AVX(4);  EXTRACT_AVX(5);  EXTRACT_AVX(6);  EXTRACT_AVX(7);
-    EXTRACT_AVX(8);  EXTRACT_AVX(9);  EXTRACT_AVX(10);  EXTRACT_AVX(11);
-    EXTRACT_AVX(12);  EXTRACT_AVX(13);  EXTRACT_AVX(14);  EXTRACT_AVX(15);
-#undef EXTRACT_AVX
-#elif defined(AVX2)
-    #define EXTRACT_AVX(i) score_arr[i] = _mm256_extract_epi32(score, i)
-    EXTRACT_AVX(0);  EXTRACT_AVX(1);  EXTRACT_AVX(2);  EXTRACT_AVX(3);
-    EXTRACT_AVX(4);  EXTRACT_AVX(5);  EXTRACT_AVX(6);  EXTRACT_AVX(7);
-#undef EXTRACT_AVX
+#if defined(UNGAPPED_HAS_PAIR32)
+static const unsigned int POS_BATCH = 2u * UNGAPPED_SIMD_LANES;
+static const unsigned int NEG_BATCH = 16u * UNGAPPED_SIMD_LANES;
 #else
-#define EXTRACT_SSE(i) score_arr[i] = _mm_extract_epi32(score, i)
-    EXTRACT_SSE(0);  EXTRACT_SSE(1);   EXTRACT_SSE(2);  EXTRACT_SSE(3);
-#undef EXTRACT_SSE
+static const unsigned int POS_BATCH = UNGAPPED_SIMD_LANES;
+static const unsigned int NEG_BATCH = 4u * UNGAPPED_SIMD_LANES;
 #endif
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+// Keep random offset and sequence prefetches out of the L1 streaming path.
+static const int UNGAPPED_PREFETCH_LOCALITY = 1;
+#else
+static const int UNGAPPED_PREFETCH_LOCALITY = 0;
+#endif
+static const size_t PROFILE_COL_STRIDE = 32u;
+alignas(16) static const unsigned char ZERO_PAD_8[8] = { 31, 31, 31, 31, 31, 31, 31, 31 };
+
+// Lanes are sorted by length; retired lanes point to the longest remaining slice so loads stay full-width.
+struct LaneGroup {
+    const unsigned char *ptrs[UNGAPPED_SIMD_LANES];
+    alignas(16) unsigned int lens[UNGAPPED_SIMD_LANES];
+    CounterResult *hits[UNGAPPED_SIMD_LANES];
+    unsigned int count, active;
+};
+
+struct AlignCtx {
+    const unsigned char *profile;
+    const unsigned char *seqData;
+    const size_t *seqOffsets;
+    const unsigned char *seqDataEnd;
+    const unsigned char *dbRemap;
+    unsigned char **remapBuffer;
+    unsigned int *remapBufferSize;
+    unsigned int queryLen;
+    CounterResult *rawHits[POS_BATCH];
+    unsigned int rawDiag, rawCount;
+    const unsigned char *readyPtrs[POS_BATCH];
+    unsigned int readyLens[POS_BATCH];
+    CounterResult *readyHits[POS_BATCH];
+    unsigned int readyDiag, readyCount;
+};
+
+static inline void ensureRemapBuffer(unsigned char **buf, unsigned int *bufSize, unsigned int needed) {
+    if (UNLIKELY(needed > *bufSize)) {
+        *bufSize = std::max(needed, (*bufSize) * 2u);
+        *buf = (unsigned char *)realloc(*buf, *bufSize);
+    }
+}
+
+static inline void remapSeq(unsigned char *dst, const unsigned char *src,
+                            unsigned int len, const unsigned char *remap) {
+    for (unsigned int p = 0; p < len; ++p) {
+        dst[p] = remap[src[p]];
+    }
+}
+
+static inline int scalarKadane(const unsigned char *col, const unsigned char *seq,
+                               unsigned int len, int s = 0, int bm = 0) {
+    for (unsigned int p = 0; p < len; ++p) {
+        s += (int)(int8_t)col[seq[p]];
+        s = (s > 0) ? s : 0;
+        bm = (s > bm) ? s : bm;
+        col += PROFILE_COL_STRIDE;
+    }
+    return bm;
+}
+
+static inline int scoreDiagonal(const unsigned char *profile, unsigned int queryLen,
+                                const unsigned char *dbPtr, unsigned int dbLen, int diag) {
+    if (diag >= 0) {
+        unsigned int d = (unsigned int)diag;
+        return (d < queryLen)
+            ? scalarKadane(profile + (size_t)d * PROFILE_COL_STRIDE, dbPtr, std::min(dbLen, queryLen - d))
+            : 0;
+    }
+    unsigned int d = (unsigned int)(-diag);
+    return (d < dbLen)
+        ? scalarKadane(profile, dbPtr + d, std::min(dbLen - d, queryLen))
+        : 0;
+}
+
+static int computeLongScore(const unsigned char *profile, unsigned int queryLen,
+                            const unsigned char *dbPtr, unsigned int dbLen, unsigned short diagonal) {
+    int totalMax = 0;
+    const int lo = -(int)(1u + dbLen / 65536u);
+    const int hi = (int)(queryLen / 65536u);
+    for (int k = lo; k <= hi; ++k) {
+        totalMax = std::max(totalMax, scoreDiagonal(profile, queryLen,
+                                                    dbPtr, dbLen, k * 65536 + (int)diagonal));
+    }
+    return totalMax;
+}
+
+static inline void insertionSortU32(uint32_t *keys, unsigned int count) {
+    for (unsigned int i = 1; i < count; ++i) {
+        const uint32_t key = keys[i];
+        if (keys[i - 1] > key) {
+            unsigned int j = i;
+            do {
+                keys[j] = keys[j - 1];
+                --j;
+            } while (j > 0 && keys[j - 1] > key);
+            keys[j] = key;
+        }
+    }
+}
+
+static inline void retireFinished(LaneGroup *g, unsigned int pos, const ungapped_vec_t vMax) {
+    if (g->active < g->count && g->lens[g->active] <= pos) {
+        alignas(16) unsigned char tmpMax[UNGAPPED_SIMD_LANES];
+        ungapped_store(tmpMax, vMax);
+        const unsigned char *longest = g->ptrs[g->count - 1];
+        while (g->active < g->count && g->lens[g->active] <= pos) {
+            unsigned int k = g->active++;
+            g->hits[k]->count = (unsigned char)(tmpMax[k] ^ 0x80u);
+            g->ptrs[k] = longest;
+        }
+    }
+}
+
+UNGAPPED_COLD static void scoreBlock8Safe(
+        const LaneGroup *g, unsigned int pos, const unsigned char *prof32,
+        ungapped_vec_t *vScore, ungapped_vec_t *vMax) {
+    alignas(8) unsigned char tailBuf[UNGAPPED_SIMD_LANES][8];
+    const unsigned char *tailPtrs[UNGAPPED_SIMD_LANES];
+    for (unsigned int k = 0; k < UNGAPPED_SIMD_LANES; ++k) {
+        tailPtrs[k] = ZERO_PAD_8;
+    }
+    unsigned int k = g->active;
+    for (; k < g->count && pos + 8u > g->lens[k]; ++k) {
+        memcpy(tailBuf[k], ZERO_PAD_8, 8);
+        memcpy(tailBuf[k], g->ptrs[k] + pos, g->lens[k] - pos);
+        tailPtrs[k] = tailBuf[k];
+    }
+    for (; k < g->count; ++k) {
+        tailPtrs[k] = g->ptrs[k] + pos;
+    }
+    simdui8_score_block8(tailPtrs, NULL, 0, prof32, vScore, vMax);
+}
+
+static void finishTail(const LaneGroup *g, const unsigned char *profBase,
+                       unsigned int pos, const ungapped_vec_t vScore, const ungapped_vec_t vMax) {
+    if (g->active < g->count) {
+        alignas(16) unsigned char curScore[UNGAPPED_SIMD_LANES];
+        alignas(16) unsigned char curMax[UNGAPPED_SIMD_LANES];
+        ungapped_store(curScore, vScore);
+        ungapped_store(curMax, vMax);
+        for (unsigned int k = g->active; k < g->count; ++k) {
+            int m = scalarKadane(profBase + (size_t)pos * PROFILE_COL_STRIDE,
+                                 g->ptrs[k] + pos, g->lens[k] - pos,
+                                 (int)(curScore[k] ^ 0x80u), (int)(curMax[k] ^ 0x80u));
+            g->hits[k]->count = (unsigned char)std::min(255, m);
+        }
+    }
+}
+
+template <unsigned int NG>
+static inline UNGAPPED_ALWAYS_INLINE void stepGroupsSimd(
+        const LaneGroup *grp, bool masked, unsigned int pos, const unsigned char *profCol,
+        ungapped_vec_t *s0, ungapped_vec_t *m0, ungapped_vec_t *s1, ungapped_vec_t *m1) {
+#if defined(UNGAPPED_HAS_PAIR32)
+    if (NG == 2u) {
+        simdui8_score_block32x8_neon(grp[0].ptrs, masked ? grp[0].lens : NULL,
+                                     grp[NG - 1].ptrs, masked ? grp[NG - 1].lens : NULL,
+                                     pos, profCol, s0, m0, s1, m1);
+        return;
+    }
+#endif
+    (void)s1; (void)m1;
+    simdui8_score_block8(grp[0].ptrs, masked ? grp[0].lens : NULL, pos, profCol, s0, m0);
+}
+
+// Local copies ts/tm isolate the address-taking cold call so s0/m0/s1/m1 stay in SIMD registers.
+static inline void stepSafeGroup(const LaneGroup *g, unsigned int pos, const unsigned char *profCol,
+                                 ungapped_vec_t *s, ungapped_vec_t *m) {
+    ungapped_vec_t ts = *s, tm = *m;
+    scoreBlock8Safe(g, pos, profCol, &ts, &tm);
+    *s = ts; *m = tm;
+}
+
+template <unsigned int NG>
+static void scoreGroupsSimd(const unsigned char *profBase,
+                            const unsigned char **ptrs, const unsigned int *lens,
+                            CounterResult **hits, unsigned int count, bool alreadySorted,
+                            const unsigned char *seqDataEnd) {
+    LaneGroup grp[NG];
+    for (unsigned int i = 0; i < NG; ++i) {
+        grp[i].count = 0;
+        grp[i].active = 0;
+    }
+    uint32_t keys[NG * UNGAPPED_SIMD_LANES];
+    if (!alreadySorted) {
+        for (unsigned int k = 0; k < count; ++k) {
+            keys[k] = (lens[k] << 8) | k;
+        }
+        insertionSortU32(keys, count);
+    }
+    unsigned int maxLen = 0;
+    for (unsigned int k = 0; k < count; ++k) {
+        unsigned int idx = alreadySorted ? k : (keys[k] & 0xFFu);
+        LaneGroup *g = &grp[(NG == 1u) ? 0u : (k & 1u)];
+        unsigned int j = g->count++;
+        g->ptrs[j] = ptrs[idx];
+        g->lens[j] = lens[idx];
+        g->hits[j] = hits[idx];
+        maxLen = lens[idx];
+    }
+    for (unsigned int i = 0; i < NG; ++i) {
+        LaneGroup *g = &grp[i];
+        const unsigned char *longest = g->ptrs[g->count - 1];
+        for (unsigned int k = g->count; k < UNGAPPED_SIMD_LANES; ++k) {
+            g->ptrs[k] = longest;
+            g->lens[k] = 0u;
+        }
+    }
+
+    bool safeOverread = (seqDataEnd != NULL);
+    if (safeOverread) {
+        for (unsigned int k = 0; k < count; ++k) {
+            if (UNLIKELY((size_t)(seqDataEnd - ptrs[k]) < (size_t)lens[k] + 7u)) {
+                safeOverread = false;
+                break;
+            }
+        }
+    }
+
+    // Store S as S - 128 so one signed saturating add clips exactly to [0, 255];
+    // distinct scalar SIMD registers keep s0/m0/s1/m1 out of stack spills on ARM64.
+    ungapped_vec_t s0 = ungapped_set1_epi8(-128), m0 = ungapped_set1_epi8(-128);
+    ungapped_vec_t s1 = ungapped_set1_epi8(-128), m1 = ungapped_set1_epi8(-128);
+    unsigned int pos = 0;
+
+    while (grp[0].active < grp[0].count && (NG == 1u || grp[NG - 1].active < grp[NG - 1].count)) {
+        unsigned int rem = grp[0].count - grp[0].active;
+        unsigned int nextLen = grp[0].lens[grp[0].active];
+        if (NG == 2u) {
+            rem += grp[NG - 1].count - grp[NG - 1].active;
+            nextLen = std::min(nextLen, grp[NG - 1].lens[grp[NG - 1].active]);
+        }
+        // Bail to scalar finishTail when only 1-2 long outlier lanes remain.
+        if (UNLIKELY(rem <= 2u && maxLen > pos + 16u)) {
+            break;
+        }
+        const unsigned int fastEnd = nextLen & ~7u;
+        for (; pos < fastEnd; pos += 8u) {
+            // Staggered +128 prefetch sweeps all lanes once every 8 blocks (64B cache line).
+            const unsigned int pfPos = pos + 128u;
+            const unsigned int pfStep = UNGAPPED_SIMD_LANES / 8u;
+            const unsigned int pi = ((pos >> 3) * pfStep) & (UNGAPPED_SIMD_LANES - 1u);
+            for (unsigned int i = 0; i < NG; ++i) {
+                for (unsigned int t = 0; t < pfStep; ++t) {
+                    if (pfPos < grp[i].lens[pi + t]) {
+                        __builtin_prefetch(grp[i].ptrs[pi + t] + pfPos, 0, UNGAPPED_PREFETCH_LOCALITY);
+                    }
+                }
+            }
+            stepGroupsSimd<NG>(grp, false, pos, profBase + (size_t)pos * PROFILE_COL_STRIDE,
+                               &s0, &m0, &s1, &m1);
+        }
+        if (nextLen != pos) {
+            const unsigned char *profCol = profBase + (size_t)pos * PROFILE_COL_STRIDE;
+            if (LIKELY(safeOverread)) {
+                stepGroupsSimd<NG>(grp, true, pos, profCol, &s0, &m0, &s1, &m1);
+            } else {
+                stepSafeGroup(&grp[0], pos, profCol, &s0, &m0);
+                if (NG == 2u) {
+                    stepSafeGroup(&grp[NG - 1], pos, profCol, &s1, &m1);
+                }
+            }
+            pos += 8u;
+        }
+        retireFinished(&grp[0], pos, m0);
+        if (NG == 2u) {
+            retireFinished(&grp[NG - 1], pos, m1);
+        }
+    }
+
+    finishTail(&grp[0], profBase, pos, s0, m0);
+    if (NG == 2u) {
+        finishTail(&grp[NG - 1], profBase, pos, s1, m1);
+    }
+}
+
+static void scoreBatchSimd(const unsigned char *profBase,
+                           const unsigned char **ptrs, const unsigned int *lens,
+                           CounterResult **hits, unsigned int count, bool alreadySorted,
+                           const unsigned char *seqDataEnd) {
+    if (count < 4u) {
+        for (unsigned int k = 0; k < count; ++k) {
+            int m = scalarKadane(profBase, ptrs[k], lens[k]);
+            hits[k]->count = (unsigned char)std::min(255, m);
+        }
+        return;
+    }
+#if defined(UNGAPPED_HAS_PAIR32)
+    if (count > UNGAPPED_SIMD_LANES) {
+        scoreGroupsSimd<2u>(profBase, ptrs, lens, hits, count, alreadySorted, seqDataEnd);
+        return;
+    }
+#endif
+    scoreGroupsSimd<1u>(profBase, ptrs, lens, hits, count, alreadySorted, seqDataEnd);
+}
+
+static inline const unsigned char *prepareSlice(const AlignCtx *ctx, const unsigned char *slicePtr,
+                                                unsigned int ovLen, unsigned int *remapOff) {
+    if (UNLIKELY(ctx->dbRemap != NULL)) {
+        unsigned char *dst = *ctx->remapBuffer + *remapOff;
+        remapSeq(dst, slicePtr, ovLen, ctx->dbRemap);
+        *remapOff += ovLen;
+        return dst;
+    }
+    __builtin_prefetch(slicePtr, 0, UNGAPPED_PREFETCH_LOCALITY);
+    if (ovLen > 64u) {
+        __builtin_prefetch(slicePtr + 64u, 0, UNGAPPED_PREFETCH_LOCALITY);
+    }
+    return slicePtr;
+}
+
+// Uses standalone malloc/free because ctx->remapBuffer may already hold live slices mid-batch.
+UNGAPPED_COLD static void scoreLongHit(
+        const AlignCtx *ctx, const unsigned char *dbPtr,
+        unsigned int dbLen, CounterResult *hit) {
+    unsigned char *longTmp = NULL;
+    if (ctx->dbRemap != NULL) {
+        longTmp = (unsigned char *)malloc(dbLen);
+        remapSeq(longTmp, dbPtr, dbLen, ctx->dbRemap);
+        dbPtr = longTmp;
+    }
+    int m = computeLongScore(ctx->profile, ctx->queryLen, dbPtr, dbLen, hit->diagonal);
+    free(longTmp);
+    hit->count = (unsigned char)std::min(255, m);
+}
+
+static inline void scoreReady(AlignCtx *ctx) {
+    if (ctx->readyCount > 0) {
+        scoreBatchSimd(ctx->profile + (size_t)ctx->readyDiag * PROFILE_COL_STRIDE,
+                       ctx->readyPtrs, ctx->readyLens, ctx->readyHits, ctx->readyCount,
+                       false, ctx->seqDataEnd);
+        ctx->readyCount = 0;
+    }
+}
+
+static inline void resolvePos(AlignCtx *ctx, unsigned int uDiag,
+                              CounterResult * const *hits, unsigned int cnt) {
+    const unsigned char *seqData = ctx->seqData;
+    const size_t *seqOffsets = ctx->seqOffsets;
+    const unsigned int maxOvLen = ctx->queryLen - uDiag;
+    if (UNLIKELY(ctx->dbRemap != NULL)) {
+        ensureRemapBuffer(ctx->remapBuffer, ctx->remapBufferSize, cnt * maxOvLen);
+    }
+    unsigned int validCount = 0, remapOff = 0;
+    for (unsigned int i = 0; i < cnt; ++i) {
+        CounterResult *hit = hits[i];
+        size_t off0 = seqOffsets[hit->id];
+        unsigned int dbLen = (unsigned int)(seqOffsets[hit->id + 1] - off0);
+        const unsigned char *dbPtr = seqData + off0;
+        if (UNLIKELY(dbLen >= 32768u)) {
+            scoreLongHit(ctx, dbPtr, dbLen, hit);
+            continue;
+        }
+        unsigned int ovLen = std::min(dbLen, maxOvLen);
+        if (UNLIKELY(ovLen == 0)) {
+            continue;
+        }
+        ctx->readyPtrs[validCount] = prepareSlice(ctx, dbPtr, ovLen, &remapOff);
+        ctx->readyLens[validCount] = ovLen;
+        ctx->readyHits[validCount] = hit;
+        ++validCount;
+    }
+    ctx->readyDiag = uDiag;
+    ctx->readyCount = validCount;
+}
+
+static inline void submitPosBatch(AlignCtx *ctx, unsigned int uDiag,
+                                  CounterResult **slot, unsigned int cnt) {
+    if (UNLIKELY(ctx->dbRemap != NULL)) {
+        resolvePos(ctx, uDiag, slot, cnt);
+        scoreReady(ctx);
+        return;
+    }
+    for (unsigned int k = 0; k < cnt; ++k) {
+        __builtin_prefetch(ctx->seqOffsets + slot[k]->id, 0, UNGAPPED_PREFETCH_LOCALITY);
+    }
+    scoreReady(ctx);
+    if (ctx->rawCount > 0) {
+        resolvePos(ctx, ctx->rawDiag, ctx->rawHits, ctx->rawCount);
+    }
+    ctx->rawDiag = uDiag;
+    ctx->rawCount = cnt;
+    memcpy(ctx->rawHits, slot, cnt * sizeof(CounterResult *));
+}
+
+// Bounded counting sort for typical queries (< 4096); SORT_SERIAL fallback for long queries.
+static void orderByLength(const unsigned int *lens, unsigned int count,
+                          unsigned int queryLen, uint32_t *keys) {
+    const unsigned int maxBuckets = 4096u;
+    if (queryLen >= maxBuckets) {
+        for (unsigned int k = 0; k < count; ++k) {
+            keys[k] = (lens[k] << 16) | k;
+        }
+        SORT_SERIAL(keys, keys + count);
+        return;
+    }
+    uint16_t next[maxBuckets];
+    memset(next, 0, (queryLen + 1u) * sizeof(*next));
+    for (unsigned int k = 0; k < count; ++k) {
+        ++next[lens[k]];
+    }
+    unsigned int pos = 0;
+    for (unsigned int len = 0; len <= queryLen; ++len) {
+        const unsigned int n = next[len];
+        next[len] = (uint16_t)pos;
+        pos += n;
+    }
+    for (unsigned int k = 0; k < count; ++k) {
+        keys[next[lens[k]]++] = k;
+    }
+}
+
+// Batch non-positive diagonals (d <= 0, all starting at profBase + 0); overlap seqOffsets prefetches with scoreReady.
+static void flushNegBuf(AlignCtx *ctx, CounterResult **negBuf, unsigned int negCount) {
+    const unsigned char *seqData = ctx->seqData;
+    const size_t *seqOffsets = ctx->seqOffsets;
+    for (unsigned int i = 0; i < negCount; ++i) {
+        __builtin_prefetch(seqOffsets + negBuf[i]->id, 0, UNGAPPED_PREFETCH_LOCALITY);
+    }
+    scoreReady(ctx);
+    if (UNLIKELY(ctx->dbRemap != NULL)) {
+        ensureRemapBuffer(ctx->remapBuffer, ctx->remapBufferSize, negCount * ctx->queryLen);
+    }
+
+    const unsigned char *rawPtrs[NEG_BATCH];
+    unsigned int rawLens[NEG_BATCH];
+    CounterResult *rawHits[NEG_BATCH];
+    uint32_t sortKeys[NEG_BATCH];
+    unsigned int validCount = 0, remapOff = 0;
+
+    for (unsigned int i = 0; i < negCount; ++i) {
+        CounterResult *hit = negBuf[i];
+        size_t off0 = seqOffsets[hit->id];
+        unsigned int dbLen = (unsigned int)(seqOffsets[hit->id + 1] - off0);
+        const unsigned char *dbPtr = seqData + off0;
+        if (UNLIKELY(dbLen >= 32768u)) {
+            scoreLongHit(ctx, dbPtr, dbLen, hit);
+            continue;
+        }
+        unsigned int dOff = (unsigned int)(-(int)(short)hit->diagonal);
+        if (UNLIKELY(dOff >= dbLen)) {
+            continue;
+        }
+        unsigned int ovLen = std::min(dbLen - dOff, ctx->queryLen);
+        rawPtrs[validCount] = prepareSlice(ctx, dbPtr + dOff, ovLen, &remapOff);
+        rawLens[validCount] = ovLen;
+        rawHits[validCount] = hit;
+        ++validCount;
+    }
+
+    if (validCount > POS_BATCH) {
+        orderByLength(rawLens, validCount, ctx->queryLen, sortKeys);
+        for (unsigned int base = 0; base < validCount; base += POS_BATCH) {
+            unsigned int cnt = std::min(POS_BATCH, validCount - base);
+            const unsigned char *bPtrs[POS_BATCH];
+            unsigned int bLens[POS_BATCH];
+            CounterResult *bHits[POS_BATCH];
+            for (unsigned int k = 0; k < cnt; ++k) {
+                unsigned int idx = sortKeys[base + k] & 0xFFFFu;
+                bPtrs[k] = rawPtrs[idx];
+                bLens[k] = rawLens[idx];
+                bHits[k] = rawHits[idx];
+            }
+            scoreBatchSimd(ctx->profile, bPtrs, bLens, bHits, cnt, true, ctx->seqDataEnd);
+        }
+    } else {
+        scoreBatchSimd(ctx->profile, rawPtrs, rawLens, rawHits, validCount, false, ctx->seqDataEnd);
+    }
 }
 
 UngappedAlignment::UngappedAlignment(const unsigned int maxSeqLen,
                                      BaseMatrix *substitutionMatrix, SequenceLookup *sequenceLookup,
                                      const unsigned char *dbRemap)
-        : subMatrix(substitutionMatrix), sequenceLookup(sequenceLookup), dbRemap(dbRemap) {
-    score_arr = new unsigned int[DIAGONALBINSIZE];
-    diagonalCounter = new unsigned char[DIAGONALCOUNT];
-    queryProfile   = (char *) malloc_simd_int((Sequence::PROFILE_AA_SIZE + 1) * maxSeqLen);
-    memset(queryProfile, 0, (Sequence::PROFILE_AA_SIZE + 1) * maxSeqLen);
-    aaCorrectionScore = (char *) malloc_simd_int(maxSeqLen);
-    diagonalMatches = new CounterResult*[DIAGONALCOUNT * DIAGONALBINSIZE];
-    if (dbRemap != NULL) {
-        remapBufferSize = maxSeqLen * DIAGONALBINSIZE;
-        remapBuffer = (unsigned char*)malloc(remapBufferSize);
-    } else {
-        remapBuffer = NULL;
-        remapBufferSize = 0;
-    }
+        : queryLen(0), posMatches(NULL), posCounter(NULL), posBinCap(0),
+          subMatrix(substitutionMatrix), sequenceLookup(sequenceLookup), dbRemap(dbRemap),
+          remapBuffer(NULL), remapBufferSize(0) {
+    profile = (unsigned char *)malloc_simd_int(PROFILE_COL_STRIDE * ((size_t)maxSeqLen + 8u));
 }
 
 UngappedAlignment::~UngappedAlignment() {
-    delete [] diagonalMatches;
-    free(aaCorrectionScore);
-    free(queryProfile);
-    delete [] diagonalCounter;
-    delete [] score_arr;
-    if (remapBuffer != NULL) {
-        free(remapBuffer);
-    }
+    delete[] posMatches;
+    delete[] posCounter;
+    free(profile);
+    free(remapBuffer);
 }
 
 void UngappedAlignment::align(CounterResult *results, size_t resultSize) {
-    if (dbRemap != NULL) {
-        computeScores<true>(queryProfile, queryLen, results, resultSize);
-    } else {
-        computeScores<false>(queryProfile, queryLen, results, resultSize);
+    const unsigned int qLen = queryLen;
+    if (UNLIKELY(qLen == 0 || resultSize == 0)) {
+        return;
     }
-}
-
-
-int UngappedAlignment::scalarDiagonalScoring(const char * profile,
-                                             const unsigned int seqLen,
-                                             const unsigned char * dbSeq) {
-    int max = 0;
-    int score = 0;
-    for(unsigned int pos = 0; pos < seqLen; pos++){
-        int curr = *((profile + pos * (Sequence::PROFILE_AA_SIZE + 1)) + dbSeq[pos]);
-        score = curr + score;
-        score = (score < 0) ? 0 : score;
-        max = (score > max)? score : max;
-    }
-    return max;
-}
-
-template <unsigned int T>
-void UngappedAlignment::unrolledDiagonalScoring(const char * profile,
-                                                const unsigned int * seqLen,
-                                                const unsigned char ** dbSeq,
-                                                unsigned int * max) {
-    unsigned int maxScores[DIAGONALBINSIZE];
-    simd_int zero = simdi32_set(0);
-    simd_int maxVec = simdi32_set(0);
-    simd_int score = simdi32_set(0);
-
-    for(unsigned int pos = 0; pos < seqLen[0]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore0 =  profileColumn[dbSeq[0][pos]];
-        int subScore1 =  profileColumn[dbSeq[1][pos]];
-        int subScore2 =  profileColumn[dbSeq[2][pos]];
-        int subScore3 =  profileColumn[dbSeq[3][pos]];
-#ifdef AVX2
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, subScore1, subScore0);
-#elif defined(AVX512)
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, subScore1, subScore0);
-#else
-        simd_int subScores = _mm_set_epi32(subScore3, subScore2, subScore1, subScore0);
-#endif
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[0]; pos < seqLen[1]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore1 =  profileColumn[dbSeq[1][pos]];
-        int subScore2 =  profileColumn[dbSeq[2][pos]];
-        int subScore3 =  profileColumn[dbSeq[3][pos]];
-#ifdef AVX2
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, subScore1, 0);
-#elif defined(AVX512)
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, subScore1, 0);
-#else
-        simd_int subScores = _mm_set_epi32(subScore3, subScore2, subScore1, 0);
-#endif
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[1]; pos < seqLen[2]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore2 =  profileColumn[dbSeq[2][pos]];
-        int subScore3 =  profileColumn[dbSeq[3][pos]];
-#ifdef AVX2
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, 0, 0);
-#elif defined(AVX512)
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, subScore4, subScore3, subScore2, 0, 0);
-#else
-        simd_int subScores = _mm_set_epi32(subScore3, subScore2, 0, 0);
-#endif
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[2]; pos < seqLen[3]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore3 =  profileColumn[dbSeq[3][pos]];
-#ifdef AVX2
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, subScore4, subScore3, 0, 0, 0);
-#elif defined(AVX512)
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, subScore4, subScore3, 0, 0, 0);
-#else
-        simd_int subScores = _mm_set_epi32(subScore3, 0, 0, 0);
-#endif
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-#if defined(AVX2)
-    for(unsigned int pos = seqLen[3]; pos < seqLen[4]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, subScore4, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[4]; pos < seqLen[5]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, subScore5, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[5]; pos < seqLen[6]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, subScore6, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[6]; pos < seqLen[7]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        simd_int subScores = _mm256_set_epi32(subScore7, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-#elif defined(AVX512)
-    for(unsigned int pos = seqLen[3]; pos < seqLen[4]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore4 =  profileColumn[dbSeq[4][pos]];
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, subScore4, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[4]; pos < seqLen[5]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore5 =  profileColumn[dbSeq[5][pos]];
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, subScore5, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[5]; pos < seqLen[6]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore6 =  profileColumn[dbSeq[6][pos]];
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, subScore6, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[6]; pos < seqLen[7]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore7 =  profileColumn[dbSeq[7][pos]];
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            subScore7, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[7]; pos < seqLen[8]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore8 =  profileColumn[dbSeq[8][pos]];
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, subScore8,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[8]; pos < seqLen[9]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore9 =  profileColumn[dbSeq[9][pos]];
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, subScore9, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[9]; pos < seqLen[10]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore10 =  profileColumn[dbSeq[10][pos]];
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, subScore10, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[10]; pos < seqLen[11]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore11 =  profileColumn[dbSeq[11][pos]];
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, subScore11, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[11]; pos < seqLen[12]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore12 =  profileColumn[dbSeq[12][pos]];
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, subScore12, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[12]; pos < seqLen[13]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore13 =  profileColumn[dbSeq[13][pos]];
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, subScore13, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[13]; pos < seqLen[14]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore14 =  profileColumn[dbSeq[14][pos]];
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, subScore14, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-    for(unsigned int pos = seqLen[14]; pos < seqLen[15]; pos++){
-        const char * profileColumn = (profile + pos * T);
-        int subScore15 =  profileColumn[dbSeq[15][pos]];
-        simd_int subScores = _mm512_set_epi32(
-            subScore15, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0);
-        score = simdi32_add(score, subScores);
-        score = simdi32_max(score, zero);
-        maxVec = simdui8_max(maxVec, score);
-    }
-#endif
-
-    extractScores(maxScores, maxVec);
-
-    for(size_t i = 0; i < DIAGONALBINSIZE; i++){
-        max[i] = std::max(maxScores[i], max[i]);
-    }
-}
-
-template <bool HasRemap>
-void UngappedAlignment::scoreDiagonalAndUpdateHits(const char * queryProfile,
-                                                   const unsigned int queryLen,
-                                                   const short diagonal,
-                                                   CounterResult ** hits,
-                                                   const unsigned int hitSize) {
-    //    unsigned char minDistToDiagonal = distanceFromDiagonal(diagonal);
-    //    unsigned char maxDistToDiagonal = (minDistToDiagonal == 0) ? 0 : (DIAGONALCOUNT - minDistToDiagonal);
-    //    unsigned int i_splits = computeSplit(queryLen, minDistToDiagonal);
-    unsigned short minDistToDiagonal = distanceFromDiagonal(diagonal);
-
-    if(queryLen >= 32768){
-        for (size_t hitIdx = 0; hitIdx < hitSize; hitIdx++) {
-            const DBLocalId seqId = hits[hitIdx]->id;
-            unsigned int dbLen;
-            const unsigned char *dbPtr = getDbSeq<HasRemap>(seqId, dbLen);
-            std::pair<const unsigned char *, const unsigned int> dbSeq = std::make_pair(dbPtr, dbLen);
-            int max = computeLongScore(queryProfile, queryLen, dbSeq, diagonal);
-            hits[hitIdx]->count = static_cast<unsigned char>(std::min(255, max));
+    if (UNLIKELY(qLen >= 32768u)) {
+        for (size_t i = 0; i < resultSize; ++i) {
+            if (results[i].count == 0) {
+                results[i].count = (unsigned char)std::min(255, scoreSingelSequenceByCounterResult(results[i]));
+            }
         }
         return;
     }
-    memset(score_arr, 0, sizeof(unsigned int) * DIAGONALBINSIZE);
-    if (hitSize == DIAGONALBINSIZE) {
-        struct DiagonalSeq{
-            unsigned char * seq;
-            unsigned int seqLen;
-            unsigned int id;
-            static bool compareDiagonalSeqByLen(const DiagonalSeq &first, const DiagonalSeq &second) {
-                return first.seqLen < second.seqLen;
-            }
-        };
-        DiagonalSeq seqs[DIAGONALBINSIZE];
-        unsigned int bufOffset = 0;
-        for (unsigned int seqIdx = 0; seqIdx < hitSize; seqIdx++) {
-            unsigned int tmpLen;
-            const unsigned char *tmpPtr = getDbSeq<HasRemap>(hits[seqIdx]->id, tmpLen, bufOffset);
-            if(tmpLen >= 32768){
-                // hack to avoid too long sequences
-                // this sequences will be processed by computeLongScore later
-                seqs[seqIdx].seq = (unsigned char *) tmpPtr;
-                seqs[seqIdx].seqLen = 0;
-                seqs[seqIdx].id = seqIdx;
-            }else{
-                seqs[seqIdx].seq = (unsigned char *) tmpPtr;
-                seqs[seqIdx].seqLen = tmpLen;
-                seqs[seqIdx].id = seqIdx;
-                if (HasRemap) {
-                    bufOffset += tmpLen;
-                }
-            }
-        }
-        std::sort(seqs, seqs+DIAGONALBINSIZE, DiagonalSeq::compareDiagonalSeqByLen);
-        unsigned int targetMaxLen = seqs[DIAGONALBINSIZE-1].seqLen;
-        if (diagonal >= 0 && minDistToDiagonal < queryLen) {
-            const unsigned char * tmpSeqs[DIAGONALBINSIZE];
-            unsigned int seqLength[DIAGONALBINSIZE];
-            unsigned int minSeqLen = std::min(targetMaxLen, queryLen - minDistToDiagonal);
-            for(size_t i = 0; i < DIAGONALBINSIZE; i++) {
-                tmpSeqs[i] = seqs[i].seq;
-                seqLength[i] = std::min(seqs[i].seqLen, minSeqLen);
-            }
-            unrolledDiagonalScoring<Sequence::PROFILE_AA_SIZE + 1>(queryProfile + (minDistToDiagonal * (Sequence::PROFILE_AA_SIZE + 1)),
-                                                                   seqLength, tmpSeqs, score_arr);
 
-        } else if (diagonal < 0 && minDistToDiagonal < targetMaxLen) {
-            const unsigned char * tmpSeqs[DIAGONALBINSIZE];
-            unsigned int seqLength[DIAGONALBINSIZE];
-            unsigned int minSeqLen = std::min(targetMaxLen - minDistToDiagonal, queryLen);
-            for(size_t i = 0; i < DIAGONALBINSIZE; i++) {
-                tmpSeqs[i] = seqs[i].seq + minDistToDiagonal;
-                seqLength[i] = (seqs[i].seqLen > minDistToDiagonal) ? std::min(seqs[i].seqLen - minDistToDiagonal, minSeqLen) : 0;
-            }
-            unrolledDiagonalScoring<Sequence::PROFILE_AA_SIZE + 1>(queryProfile, seqLength,
-                                                                   tmpSeqs, score_arr);
-        }
-
-        // update score
-        for(size_t hitIdx = 0; hitIdx < hitSize; hitIdx++){
-            CounterResult *const hit = hits[seqs[hitIdx].id];
-            hit->count = static_cast<unsigned char>(std::min(static_cast<unsigned int>(255),
-                                                           score_arr[hitIdx]));
-            if(seqs[hitIdx].seqLen == 0){
-                unsigned int dbLen2;
-                const unsigned char *dbPtr2 = getDbSeq<HasRemap>(hit->id, dbLen2);
-                if(dbLen2 >= 32768){
-                    std::pair<const unsigned char *, const unsigned int> dbSeq2 = std::make_pair(dbPtr2, dbLen2);
-                    int max = computeLongScore(queryProfile, queryLen, dbSeq2, diagonal);
-                    hit->count = static_cast<unsigned char>(std::min(255, max));
-                }
-            }
-        }
-    }else {
-        for (size_t hitIdx = 0; hitIdx < hitSize; hitIdx++) {
-            const DBLocalId seqId = hits[hitIdx]->id;
-            unsigned int dbLen;
-            const unsigned char *dbPtr = getDbSeq<HasRemap>(seqId, dbLen);
-            std::pair<const unsigned char *, const unsigned int> dbSeq = std::make_pair(dbPtr, dbLen);
-            int max;
-            if(dbSeq.second >= 32768){
-                max = computeLongScore(queryProfile, queryLen, dbSeq, diagonal);
-            }else{
-                max = computeSingelSequenceScores(queryProfile, queryLen, dbSeq, diagonal, minDistToDiagonal);
-            }
-            hits[hitIdx]->count = static_cast<unsigned char>(std::min(255, max));
-        }
+    if (UNLIKELY(qLen > posBinCap)) {
+        delete[] posMatches;
+        delete[] posCounter;
+        posBinCap = std::max(qLen, std::max(posBinCap * 2u, 256u));
+        posMatches = new CounterResult *[(size_t)posBinCap * POS_BATCH];
+        posCounter = new unsigned char[posBinCap];
+        memset(posCounter, 0, posBinCap * sizeof(unsigned char));
     }
-}
 
-int UngappedAlignment::computeLongScore(const char * queryProfile, unsigned int queryLen,
-                                        std::pair<const unsigned char *, const unsigned int> &dbSeq,
-                                        unsigned short diagonal){
-    int totalMax=0;
-    for(unsigned int devisions = 1; devisions <= 1+ dbSeq.second /32768; devisions++ ){
-        int realDiagonal = (-devisions * 65536  + diagonal);
-        int minDistToDiagonal = abs(realDiagonal);
-        int max = computeSingelSequenceScores(queryProfile, queryLen, dbSeq, realDiagonal, minDistToDiagonal);
-        totalMax = std::max(totalMax, max);
-    }
-    for(unsigned int devisions = 0; devisions <= queryLen/65536; devisions++ ) {
-        int realDiagonal = (devisions*65536+diagonal);
-        int minDistToDiagonal = abs(realDiagonal);
-        int max = computeSingelSequenceScores(queryProfile, queryLen, dbSeq, realDiagonal, minDistToDiagonal);
-        totalMax = std::max(totalMax, max);
-    }
-    return totalMax;
-}
+    const unsigned char *seqData = (const unsigned char *)sequenceLookup->getData();
+    const size_t *seqOffsets = sequenceLookup->getOffsets();
+    const int64_t seqDataSize = sequenceLookup->getDataSize();
 
-template <bool HasRemap>
-void UngappedAlignment::computeScores(const char *queryProfile,
-                                      const unsigned int queryLen,
-                                      CounterResult * results,
-                                      const size_t resultSize) {
-    memset(diagonalCounter, 0, DIAGONALCOUNT * sizeof(unsigned char));
-    for(size_t i = 0; i < resultSize; i++){
-//        // skip all that count not find enough diagonals
-//        if(results[i].count < thr){
-//            continue;
-//        }
-        const unsigned short currDiag = results[i].diagonal;
-        // skip results that already have a diagonal score
-        if(results[i].count != 0){
+    AlignCtx ctx;
+    ctx.profile = profile;
+    ctx.seqData = seqData;
+    ctx.seqOffsets = seqOffsets;
+    ctx.seqDataEnd = (dbRemap == NULL && seqDataSize > 0) ? (seqData + (size_t)seqDataSize) : NULL;
+    ctx.dbRemap = dbRemap;
+    ctx.remapBuffer = &remapBuffer;
+    ctx.remapBufferSize = &remapBufferSize;
+    ctx.queryLen = qLen;
+    ctx.rawDiag = 0;
+    ctx.rawCount = 0;
+    ctx.readyDiag = 0;
+    ctx.readyCount = 0;
+
+    CounterResult *negBuf[NEG_BATCH];
+    unsigned int negCount = 0;
+
+    for (size_t i = 0; i < resultSize; ++i) {
+        if (results[i].count != 0) {
             continue;
         }
-        diagonalMatches[currDiag * DIAGONALBINSIZE + diagonalCounter[currDiag]] = &results[i];
-        diagonalCounter[currDiag]++;
-        if(diagonalCounter[currDiag] == DIAGONALBINSIZE) {
-            scoreDiagonalAndUpdateHits<HasRemap>(queryProfile, queryLen, static_cast<short>(currDiag),
-                                       &diagonalMatches[currDiag * DIAGONALBINSIZE], diagonalCounter[currDiag]);
-            diagonalCounter[currDiag] = 0;
+        const int d = (int)(short)results[i].diagonal;
+        if (d <= 0) {
+            negBuf[negCount++] = &results[i];
+            if (negCount == NEG_BATCH) {
+                flushNegBuf(&ctx, negBuf, NEG_BATCH);
+                negCount = 0;
+            }
+        } else if (LIKELY((unsigned int)d < qLen)) {
+            const unsigned int uDiag = (unsigned int)d;
+            CounterResult **slot = posMatches + (size_t)uDiag * POS_BATCH;
+            unsigned char c = posCounter[uDiag];
+            slot[c++] = &results[i];
+            if (c == POS_BATCH) {
+                submitPosBatch(&ctx, uDiag, slot, POS_BATCH);
+                posCounter[uDiag] = 0;
+            } else {
+                posCounter[uDiag] = c;
+            }
+        } else {
+            // d >= qLen can still overlap if dbLen >= 32768 caused the 16-bit diagonal to wrap modulo 65536.
+            size_t off0 = seqOffsets[results[i].id];
+            unsigned int dbLen = (unsigned int)(seqOffsets[results[i].id + 1] - off0);
+            if (UNLIKELY(dbLen >= 32768u)) {
+                scoreLongHit(&ctx, seqData + off0, dbLen, &results[i]);
+            }
         }
     }
-    // process rest
-    for(size_t i = 0; i < DIAGONALCOUNT; i++){
-        if(diagonalCounter[i] > 0){
-            scoreDiagonalAndUpdateHits<HasRemap>(queryProfile, queryLen, static_cast<short>(i),
-                                       &diagonalMatches[i * DIAGONALBINSIZE], diagonalCounter[i]);
-        }
-        diagonalCounter[i] = 0;
+
+    if (negCount > 0) {
+        flushNegBuf(&ctx, negBuf, negCount);
     }
-}
-
-unsigned short UngappedAlignment::distanceFromDiagonal(const unsigned short diagonal) {
-    const unsigned short zero = 0;
-    const unsigned short dist1 =  zero - diagonal;
-    const unsigned short dist2 =  diagonal - zero;
-    return std::min(dist1 , dist2);
-}
-
-
-
-template <bool HasRemap>
-inline const unsigned char* UngappedAlignment::getDbSeq(DBLocalId seqId, unsigned int &outLen, unsigned int bufferOffset) {
-    std::pair<const unsigned char *, const unsigned int> raw = sequenceLookup->getSequence(seqId);
-    outLen = raw.second;
-    if (HasRemap) {
-        unsigned int needed = bufferOffset + raw.second;
-        if (needed > remapBufferSize) {
-            remapBufferSize = needed * 2;
-            remapBuffer = (unsigned char*)realloc(remapBuffer, remapBufferSize);
+    for (unsigned int d = 1; d < qLen; ++d) {
+        unsigned char c = posCounter[d];
+        if (c > 0) {
+            submitPosBatch(&ctx, d, posMatches + (size_t)d * POS_BATCH, c);
+            posCounter[d] = 0;
         }
-        unsigned char *dst = remapBuffer + bufferOffset;
-        for (unsigned int i = 0; i < raw.second; i++) {
-            dst[i] = dbRemap[raw.first[i]];
-        }
-        return dst;
     }
-    return raw.first;
+    scoreReady(&ctx);
+    if (ctx.rawCount > 0) {
+        resolvePos(&ctx, ctx.rawDiag, ctx.rawHits, ctx.rawCount);
+        scoreReady(&ctx);
+    }
 }
 
 void UngappedAlignment::createProfile(Sequence *seq,
-                                      float * biasCorrection,
+                                      float *biasCorrection,
                                       const unsigned char *numSeqOverride) {
-    queryLen = seq->L;
-    memset(queryProfile, 0, (Sequence::PROFILE_AA_SIZE + 1) * seq->L);
-    if(Parameters::isEqualDbtype(seq->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE)) {
-        // profile path: aaCorrectionScore not used
-    } else if (biasCorrection != NULL) {
-        for (int pos = 0; pos < seq->L; pos++) {
-            float aaCorrBias = biasCorrection[pos];
-            aaCorrBias = (aaCorrBias < 0.0) ? aaCorrBias/4 - 0.5 : aaCorrBias/4 + 0.5;
-            aaCorrectionScore[pos] = static_cast<char>(aaCorrBias);
+    const int qLen = seq->L;
+    queryLen = (unsigned int)qLen;
+    unsigned char * const prof = profile;
+    memset(prof, 0, ((size_t)qLen + 8u) * PROFILE_COL_STRIDE);
+
+    if (Parameters::isEqualDbtype(seq->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE)) {
+        const int8_t *profile_aln = seq->getAlignmentProfile();
+        for (int pos = 0; pos < qLen; pos++) {
+            unsigned char *col = prof + (size_t)pos * PROFILE_COL_STRIDE;
+            for (size_t aa = 0; aa < Sequence::PROFILE_AA_SIZE; aa++) {
+                col[aa] = (unsigned char)(signed char)profile_aln[aa * qLen + pos];
+            }
         }
     } else {
-        memset(aaCorrectionScore, 0, seq->L);
-    }
-    // create profile
-    if(Parameters::isEqualDbtype(seq->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE)) {
-        const int8_t * profile_aln = seq->getAlignmentProfile();
-        for (int pos = 0; pos < seq->L; pos++) {
-            for (size_t aa_num = 0; aa_num < Sequence::PROFILE_AA_SIZE; aa_num++) {
-                queryProfile[pos * (Sequence::PROFILE_AA_SIZE + 1) + aa_num] = (profile_aln[aa_num * seq->L + pos]);
-            }
-        }
-    }else{
         const unsigned char *numSeq = (numSeqOverride != NULL) ? numSeqOverride : seq->numSequence;
-        for (int pos = 0; pos < seq->L; pos++) {
-            unsigned int aaIdx = numSeq[pos];
-            for (int i = 0; i < subMatrix->alphabetSize; i++) {
-                queryProfile[pos * (Sequence::PROFILE_AA_SIZE + 1) + i] = (subMatrix->subMatrix[aaIdx][i] + aaCorrectionScore[pos]);
+        const int alphSize = subMatrix->alphabetSize;
+        short ** const subMat = subMatrix->subMatrix;
+        for (int pos = 0; pos < qLen; pos++) {
+            signed char corr = 0;
+            if (biasCorrection != NULL) {
+                float aaCorrBias = biasCorrection[pos];
+                corr = (signed char)((aaCorrBias < 0.0) ? (aaCorrBias / 4 - 0.5) : (aaCorrBias / 4 + 0.5));
+            }
+            const short *row = subMat[numSeq[pos]];
+            unsigned char *col = prof + (size_t)pos * PROFILE_COL_STRIDE;
+            for (int i = 0; i < alphSize; i++) {
+                col[i] = (unsigned char)(signed char)(row[i] + corr);
             }
         }
     }
 }
-
-int UngappedAlignment::computeSingelSequenceScores(const char *queryProfile, const unsigned int queryLen,
-                                                   std::pair<const unsigned char *, const unsigned int> &dbSeq,
-                                                   int diagonal, unsigned int minDistToDiagonal) {
-    int max = 0;
-    if(diagonal >= 0 && minDistToDiagonal < queryLen){
-        unsigned int minSeqLen = std::min(dbSeq.second, queryLen - minDistToDiagonal);
-        int scores = scalarDiagonalScoring(queryProfile + (minDistToDiagonal * (Sequence::PROFILE_AA_SIZE+1)), minSeqLen, dbSeq.first);
-        max = std::max(scores, max);
-    }else if(diagonal < 0 && minDistToDiagonal < dbSeq.second){
-        unsigned int minSeqLen = std::min(dbSeq.second - minDistToDiagonal, queryLen);
-        int scores = scalarDiagonalScoring(queryProfile, minSeqLen, dbSeq.first + minDistToDiagonal);
-        max = std::max(scores, max);
-    }
-    return max;
-}
-
 
 int UngappedAlignment::scoreSingelSequenceByCounterResult(CounterResult &result) {
-    unsigned int dbLen;
-    const unsigned char *dbPtr;
+    std::pair<const unsigned char *, const unsigned int> dbSeq = sequenceLookup->getSequence(result.id);
     if (dbRemap != NULL) {
-        dbPtr = getDbSeq<true>(result.id, dbLen);
-    } else {
-        dbPtr = getDbSeq<false>(result.id, dbLen);
+        ensureRemapBuffer(&remapBuffer, &remapBufferSize, dbSeq.second);
+        remapSeq(remapBuffer, dbSeq.first, dbSeq.second, dbRemap);
+        dbSeq.first = remapBuffer;
     }
-    unsigned short minDistToDiagonal = distanceFromDiagonal(result.diagonal);
-    return scoreSingleSequence(std::make_pair(dbPtr, dbLen), result.diagonal, minDistToDiagonal);
+    return scoreSingleSequence(dbSeq, result.diagonal, 0);
 }
 
 int UngappedAlignment::scoreSingleSequence(std::pair<const unsigned char *, const unsigned int> dbSeq,
                                            unsigned short diagonal,
-                                           unsigned short minDistToDiagonal) {
-    if(queryLen >= 32768 || dbSeq.second >= 32768) {
-        return computeLongScore(queryProfile, queryLen, dbSeq, diagonal);
-    } else {
-        return computeSingelSequenceScores(queryProfile,queryLen ,dbSeq, static_cast<short>(diagonal), minDistToDiagonal);
+                                           unsigned short /*minDistToDiagonal*/) {
+    if (queryLen >= 32768u || dbSeq.second >= 32768u) {
+        return computeLongScore(profile, queryLen, dbSeq.first, dbSeq.second, diagonal);
     }
+    return scoreDiagonal(profile, queryLen, dbSeq.first, dbSeq.second, (int)(short)diagonal);
 }

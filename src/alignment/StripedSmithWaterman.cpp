@@ -853,9 +853,13 @@ s_align SmithWaterman::ssw_align_private (
 
 	// find the alignment position
 	s_align align = alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen);
+	align.evalue = evaluer->computeEvalue(align.score1, query_length);
 
 	// no residue could be aligned
 	if (align.dbEndPos1 == -1) {
+		align.qCov = 0;
+		align.tCov = 0;
+		align.identicalAACnt = 0;
 		return align;
 	}
 
@@ -863,7 +867,6 @@ s_align SmithWaterman::ssw_align_private (
 	align.tCov = computeCov(0, align.dbEndPos1, db_length);
 
 	bool hasLowerCoverage = !(Util::hasCoverage(covThr, covMode, align.qCov, align.tCov));
-	align.evalue = evaluer->computeEvalue(align.score1, query_length);
 	bool hasLowerEvalue = align.evalue > evalueThr;
 
 	if (alignmentMode == 0 || ((alignmentMode == 2 || alignmentMode == 1) && (hasLowerEvalue || hasLowerCoverage))) {
@@ -1069,6 +1072,11 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 	block_cigar_aa_trace_xdrop(block->block_trace, res.query_idx, res.reference_idx, cigar);
 	cigar_len = block_len_cigar(cigar);
+	// the CIGAR is empty if the trace is invalid
+	if (cigar_len == 0) {
+		r.score1 = UINT32_MAX;
+		goto cleanup;
+	}
 
 	// Note: 'M' signals either query match or mismatch
 	aaIds = 0;
