@@ -61,6 +61,11 @@ int alignbykmer(int argc, const char **argv, const Command &command) {
         gapOpen = par.gapOpen.values.aminoacid();
         gapExtend = par.gapExtend.values.aminoacid();
     }
+    // Cost charged once per gap in the backtrace below, before gapExtend per gap residue.
+    // Amino-acid gaps cost gapOpen + (L - 1) * gapExtend, like the other amino-acid aligners
+    // and the E-value parameters; nucleotide gaps cost gapOpen + L * gapExtend, like ksw2.
+    const int gapOpenCost = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)
+                            ? gapOpen : gapOpen - gapExtend;
     par.printParameters(command.cmd, argc, argv, *command.params);
 
     DBReader<DBKeyType> dbr_res(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
@@ -443,7 +448,7 @@ int alignbykmer(int argc, const char **argv, const Command &command) {
                             score += subMat->subMatrix[query.numSequence[i]][target.numSequence[j]];
                         }
                         if (stretch > 0) {
-                            score -= gapOpen;
+                            score -= gapOpenCost;
                             if (strechtPath[stretch-1].i_start==strechtPath[stretch].i_end) {
                                 for (size_t pos = strechtPath[stretch].j_end; pos < strechtPath[stretch-1].j_start; pos++) {
 //                                    querystr.push_back('-');
