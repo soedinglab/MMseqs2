@@ -152,7 +152,7 @@ if (NOT ONLY_BUILD_TUNING)
     #    list(APPEND MARV_GPU_SOURCES ${MARV_HIP_ALIGNER_SOURCES})
     #endif()
 
-    set(MARV_GPU_SEARCH_IMPL_SOURCES searches/score_endpos_search.cu searches/score_only_search.cu searches/score_only_foldseek_search.cu)
+    set(MARV_GPU_SEARCH_IMPL_SOURCES searches/score_endpos_search.cu searches/score_only_search.cu searches/score_only_foldseek_search.cu searches/seeded_search.cu)
 
     set_source_files_properties(${MARV_GPU_SOURCES} marv.cu gpudatabase.cu ${MARV_GPU_SEARCH_IMPL_SOURCES} dbbatching.cu dbdata.cpp PROPERTIES LANGUAGE ${MARV_GPU_LANGUAGE})
 

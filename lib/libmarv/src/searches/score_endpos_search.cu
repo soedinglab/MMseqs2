@@ -147,6 +147,7 @@ ScoreEndposSearch::ScoreEndposSearch(GpuDatabase& gpuDatabase_, int kernelOutput
     : kernelOutputArraySize(int(std::min(size_t(kernelOutputArraySize_),
                                         std::max(size_t(1), gpuDatabase_.getNumSequences())))),
     topNSize(int(std::min(size_t(topNSize_), gpuDatabase_.getNumSequences()))), 
+    maxTopNSize(topNSize),
     maxNumQueries(maxNumQueries_),
     deviceIds(gpuDatabase_.getDeviceIds()), gpuDatabase(&gpuDatabase_)
 {
@@ -183,7 +184,50 @@ ScoreEndposSearch::ScoreEndposSearch(GpuDatabase& gpuDatabase_, int kernelOutput
 }
 
 ScoreEndposSearch::~ScoreEndposSearch(){
+    releaseQueryResources();
     destroyWorkingSets();
+}
+
+size_t ScoreEndposSearch::workspaceBytes() const {
+    auto bytes = [](const auto& buffer) {
+        return marvBackendAllocationSize(buffer.capacity() * sizeof(*buffer.data()));
+    };
+    size_t total = bytes(h_numOverflowsPerGpuPerQuery);
+    for (const auto& buffer : h_finalAlignmentScoresPerQuery) total += bytes(buffer);
+    for (const auto& buffer : h_finalReferenceIdsPerQuery) total += bytes(buffer);
+    for (const auto& buffer : h_finalSubjectEndPositionsExclPerQuery) total += bytes(buffer);
+    for (const auto& buffer : h_finalQueryEndPositionsExclPerQuery) total += bytes(buffer);
+    for (const auto& workingSet : workingSets) {
+        total += bytes(workingSet->d_kernelOutputArrayScores) + bytes(workingSet->d_kernelOutputArrayIndices)
+               + bytes(workingSet->d_kernelOutputArraySubjectEndPositionsExcl) + bytes(workingSet->d_kernelOutputArrayQueryEndPositionsExcl);
+        for (const auto& buffer : workingSet->d_topN_scores_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_refIds_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_subjectEndPositionsExcl_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_queryEndPositionsExcl_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_scores_tmp_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_refIds_tmp_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_subjectEndPositionsExcl_tmp_vec) total += bytes(buffer);
+        for (const auto& buffer : workingSet->d_topN_queryEndPositionsExcl_tmp_vec) total += bytes(buffer);
+    }
+    return total;
+}
+
+void ScoreEndposSearch::releaseQueryResources() {
+    RevertDeviceId revertDevice{};
+    if (!queryPssmPerGpuPerQuery_forStandard.empty() || !queryPssmPerGpuPerQuery_forOverflow.empty()) {
+        for (size_t gpuIdx = 0; gpuIdx < deviceIds.size(); ++gpuIdx) {
+            CUDACHECK(cudaSetDevice(deviceIds[gpuIdx]));
+            for (int queryIdx = 0; queryIdx < maxNumQueries; ++queryIdx)
+                CUDACHECK(cudaStreamSynchronize(streamsPerGpuPerQuery[gpuIdx * maxNumQueries + queryIdx]));
+            CUDACHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+    destroyPssms();
+    hostQueryPssmViews = {};
+    standardAlignerPerGpu = {};
+    overflowSettings = OverflowSettings::withoutOverflowCorrection();
+    currentQueryLengths.clear();
+    currentMinMaxValuesInPssms.clear();
 }
 
 void ScoreEndposSearch::reset(){
