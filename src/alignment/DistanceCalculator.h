@@ -114,7 +114,8 @@ public:
     template<typename T>
     static LocalAlignment ungappedAlignmentByDiagonal(const T * querySeq, unsigned int querySeqLen,
                                                       const T * dbSeq,  unsigned int dbSeqLen,
-                                                      int diagonal, const char **subMat, int alnMode) {
+                                                      int diagonal, const char **subMat, int alnMode,
+                                                      const int16_t *queryBias = NULL) {
         unsigned int minDistToDiagonal = abs(diagonal);
         LocalAlignment res;
         res.distToDiagonal = minDistToDiagonal;
@@ -129,7 +130,8 @@ public:
                 res.score = DistanceCalculator::computeSubstitutionDistance(
                         querySeq + minDistToDiagonal, dbSeq, minSeqLen, subMat, false);
             } else if (alnMode == Parameters::RESCORE_MODE_ALIGNMENT) {
-                LocalAlignment tmp = computeSubstitutionStartEndDistance(querySeq + minDistToDiagonal, dbSeq, minSeqLen, subMat);
+                LocalAlignment tmp = computeSubstitutionStartEndDistance(querySeq + minDistToDiagonal, dbSeq, minSeqLen, subMat,
+                                                                         (queryBias != NULL) ? queryBias + minDistToDiagonal : NULL);
                 res.score = tmp.score;
                 res.startPos = tmp.startPos;
                 res.endPos = tmp.endPos;
@@ -154,7 +156,7 @@ public:
                 res.score = DistanceCalculator::computeSubstitutionDistance(
                         querySeq, dbSeq + minDistToDiagonal, minSeqLen, subMat, false);
             } else if (alnMode == Parameters::RESCORE_MODE_ALIGNMENT) {
-                LocalAlignment tmp = computeSubstitutionStartEndDistance(querySeq, dbSeq + minDistToDiagonal, minSeqLen, subMat);
+                LocalAlignment tmp = computeSubstitutionStartEndDistance(querySeq, dbSeq + minDistToDiagonal, minSeqLen, subMat, queryBias);
                 res.score = tmp.score;
                 res.startPos = tmp.startPos;
                 res.endPos = tmp.endPos;
@@ -174,19 +176,33 @@ public:
     }
 
 
+    struct SubstitutionStartEndState {
+        int score;
+        int minPos;
+        int maxScore;
+        int maxStartPos;
+        int maxEndPos;
+
+        SubstitutionStartEndState() : score(0), minPos(-1), maxScore(0), maxStartPos(0), maxEndPos(0) {}
+    };
+
+    // continue the computeSubstitutionStartEndDistance loop on [begin, end)
     template<typename T>
-    static LocalAlignment computeSubstitutionStartEndDistance(const T *seq1,
-                                                              const T *seq2,
-                                                              const unsigned int length,
-                                                              const char **subMat) {
-        int maxScore = 0;
-        int maxEndPos = 0;
-        int maxStartPos = 0;
-        int minPos = -1;
-//        int maxMinPos = 0;
-        int score = 0;
-        for(unsigned int pos = 0; pos < length; pos++){
-            int curr = subMat[static_cast<unsigned char>(seq1[pos])][static_cast<unsigned char>(seq2[pos])];
+    static void extendSubstitutionStartEndDistance(const T *seq1,
+                                                   const T *seq2,
+                                                   const unsigned int begin,
+                                                   const unsigned int end,
+                                                   const char **subMat,
+                                                   const int16_t *seq1Bias,
+                                                   SubstitutionStartEndState &state) {
+        int maxScore = state.maxScore;
+        int maxEndPos = state.maxEndPos;
+        int maxStartPos = state.maxStartPos;
+        int minPos = state.minPos;
+        int score = state.score;
+        for(unsigned int pos = begin; pos < end; pos++){
+            int curr = subMat[static_cast<unsigned char>(seq1[pos])][static_cast<unsigned char>(seq2[pos])]
+                       + ((seq1Bias != NULL) ? seq1Bias[pos] : 0);
             score = curr  + score;
             const bool isMinScore = (score <= 0);
             score =  (isMinScore) ? 0 : score;
@@ -196,7 +212,22 @@ public:
             maxStartPos = (isNewMaxScore) ? minPos + 1 : maxStartPos;
             maxScore = (isNewMaxScore)? score : maxScore;
         }
-        return LocalAlignment(maxStartPos, maxEndPos, maxScore);
+        state.maxScore = maxScore;
+        state.maxEndPos = maxEndPos;
+        state.maxStartPos = maxStartPos;
+        state.minPos = minPos;
+        state.score = score;
+    }
+
+    template<typename T>
+    static LocalAlignment computeSubstitutionStartEndDistance(const T *seq1,
+                                                              const T *seq2,
+                                                              const unsigned int length,
+                                                              const char **subMat,
+                                                              const int16_t *seq1Bias = NULL) {
+        SubstitutionStartEndState state;
+        extendSubstitutionStartEndDistance(seq1, seq2, 0, length, subMat, seq1Bias, state);
+        return LocalAlignment(state.maxStartPos, state.maxEndPos, state.maxScore);
     }
 
 

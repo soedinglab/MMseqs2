@@ -3,6 +3,8 @@
 
 #include "block_aligner.h"
 #include "StripedSmithWaterman.h"
+#include "SwipeAligner.h"
+#include "DistanceCalculator.h"
 
 class EvalueComputation;
 
@@ -10,15 +12,20 @@ class BlockAligner {
 public:
     BlockAligner(
         int dbtype,
-        size_t maxSequenceLength,
-        BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
-        bool compBiasCorrection, float compBiasCorrectionScale,
-        int8_t gapOpen, int8_t gapExtend
+        BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, const SwipeAligner::BiasTable* compBiasTable, EvalueComputation * evaluer,
+        bool compBiasCorrection,
+        int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
     );
 
     ~BlockAligner();
 
     void initQuery(Sequence* query);
+    void initUngappedQuery(Sequence* query);
+    const int16_t* getQueryCompBias();
+    // nucleotides compare codes, letters may be IUPAC
+    static const char* getIdentitySeq(Sequence* sequence) {
+        return Parameters::isEqualDbtype(sequence->getSeqType(), Parameters::DBTYPE_NUCLEOTIDES) ? reinterpret_cast<const char*>(sequence->numSequence) : sequence->getSeqData();
+    }
 
     typedef struct UngappedAln_res {
         int bitScore;
@@ -38,32 +45,17 @@ public:
             bitScore(bitScore), qcov(qcov), tcov(tcov), eval(eval), alnLen(alnLen), qStart(qStart), tStart(tStart), qEnd(qEnd), tEnd(tEnd), diagonalLen(diagonalLen), score(score), diagonal(diagonal) {}
     } UngappedAln_res;
 
+    // without isExactDiagonal try all diagonals equal modulo 2^16
     BlockAligner::UngappedAln_res ungappedAlign(
         Sequence* target,
-        const unsigned short diagonal
+        int diagonal,
+        bool isExactDiagonal = false
     );
-    BlockAligner::UngappedAln_res hammingDistance(
-        Sequence* target, const unsigned short diagonal);
-
-
-
-    s_align align(
-        Sequence* currentTarget,
-        size_t qStart,
-        size_t tStart,
-        std::string& backtrace,
-        int xdrop,
-        float covThr,
-        int covMode
-    );
-
-    s_align gappedLocalAlign(
-        Sequence* currentTarget,
-        int q_idx, int t_idx,
-        Cigar* cigar, int32_t x_drop,
-        float covThr,
-        int covMode
-    );
+    // up to UNGAPPED_LANES targets, query + target length <= 65536
+    void ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal);
+    static const int UNGAPPED_LANES = VECSIZE_INT * 4;
+    // heuristic best ungapped diagonal (queryPos - dbPos)
+    int computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
 
     s_align bandedalignForward(
         Sequence* currentTarget,
@@ -104,7 +96,19 @@ public:
 
    
 private:
-    size_t maxSequenceLength;    
+    // buffers above the thread share are freed after each pair
+    size_t memoryLimit;
+    size_t threadMemory;
+    size_t queryCapacity;
+    size_t targetCapacity;
+    void allocQuery(size_t length);
+    void freeQuery();
+    void resizeQuery(size_t length);
+    void allocTarget(size_t length);
+    void freeTarget();
+    size_t reservePair(Sequence* target);
+    void releasePair(size_t bytes);
+
 // holds values of the current active query
     Sequence * currentQuery;
 
@@ -114,16 +118,13 @@ private:
     PosBias* targetBias;
     AAMatrix* matrix;
     BlockHandle blockTrace;
-    BlockHandle blockNoTrace;
     Cigar* cigar;
     Gaps gaps;
     SizeRange range;
 
     bool compBiasCorrection;
-    // weight for the correlation score, if set to 0.0 it is turned off
-    float compBiasCorrectionScale;
+    bool hasQueryCompBias;
 
-    int dbtype;
     // costs to open and extend a gap
 
     // substitution matrix
@@ -138,9 +139,39 @@ private:
     int querySeqType;
     int16_t* queryCompBias;
     int16_t* targetCompBias;
-    float *tmpCompBias;
+    std::vector<int8_t> tmpCompBias;
+    const SwipeAligner::BiasTable* compBiasTable;
     int8_t* queryRevNumSeq;
+    int8_t* targetRevNumSeq;
     int16_t* queryCompBiasRev;
+    Sequence* compBiasQuery;
+    DBKeyType compBiasQueryKey;
+    int compBiasQueryLength;
+    void computeQueryCompBias();
+
+    UngappedAln_res getUngappedAlnRes(Sequence* target, const DistanceCalculator::LocalAlignment& alignment);
+    std::vector<int16_t> laneScores;
+
+    // ungappedAlignmentByDiagonal, in byte lanes if hasUngappedDiagonalTables
+    DistanceCalculator::LocalAlignment ungappedAlignDiagonal(Sequence* target, int diagonal);
+    struct UngappedDiagonalTables {
+        int8_t rowOffsets[UNGAPPED_LANES];
+        int8_t pairScores[2][UNGAPPED_LANES];
+        int8_t transposeUp[4][UNGAPPED_LANES];
+        int8_t transposeDown[4][UNGAPPED_LANES];
+        int8_t transposeMask[4][UNGAPPED_LANES];
+        int8_t laneGroupMask[VECSIZE_INT / 4][UNGAPPED_LANES];
+    } ungappedDiagonalTables;
+    bool hasUngappedDiagonalTables;
+
+    // computeBestDiagonal
+    int8_t* diagSubMatrix;
+    int8_t* diagShuffleScores;
+    int16_t* diagProfileWord;
+    int8_t* diagProfileByte;
+    size_t diagProfileStride;
+    bool isDiagProfileStale;
+    bool isDiagWordProfileStale;
     
 };
 

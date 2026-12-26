@@ -5,6 +5,7 @@
 #include "CommandCaller.h"
 #include "ByteParser.h"
 #include "FileUtil.h"
+#include "MMseqsNode.h"
 
 #include <map>
 #include <iomanip>
@@ -172,6 +173,8 @@ Parameters::Parameters():
         PARAM_NUM_COUNTS(PARAM_NUM_COUNTS_ID, "--num-count-table", "Number of count table based center swapping", "Number of count table based center swapping", typeid(int), (void *) &countTableIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_INCLUDE_ADJACENCY(PARAM_INCLUDE_ADJACENCY_ID, "--include-adjacency", "Include adjacency based center swapping", "Include adjacency based center swapping", typeid(bool), (void *) &includeAdjacency, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NUM_ADJACENCY(PARAM_NUM_ADJACENCY_ID, "--num-adjacency", "Number of adjacency based center swapping", "Number of adjacency based center swapping", typeid(int), (void *) &adjIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: diagonal of the k-mer match or prefilter hit\n1: best diagonal of an ungapped scan", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_ALIGN2CLUST_ALIGNER_MODE(PARAM_ALIGN2CLUST_ALIGNER_MODE_ID, "--align2clust-aligner-mode", "Align2clust aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: forward pass and traceback of several targets at once (SWIPE), also the seed extensions of the representative targets", typeid(int), (void *) &align2clustAlignerMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGNER_MODE(PARAM_ALIGNER_MODE_ID, "--aligner-mode", "Aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: SWIPE forward pass for full batches of targets, then the same backward pass and traceback as 0", typeid(int), (void *) &alignerMode, "^[0-1]$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_PARALLELISM(PARAM_USE_PARALLELISM_ID, "--use-parallelism", "Use parallelism", "Enable or disable parallel execution for group assignment and related k-mer processing steps", typeid(bool), (void *) &useParallelism, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NEED_WRITEBUFFER(PARAM_NEED_WRITEBUFFER_ID, "--need-write-buffer", "Use write buffer", "Enable or disable allocation of an auxiliary write buffer for intermediate per-thread or per-iteration output and merge steps", typeid(bool), (void *) &needWriteBuffer, "^[0-1]{1}$", MMseqsParameter::COMMAND_HIDDEN),
@@ -460,6 +463,8 @@ Parameters::Parameters():
 
     // align2clust
     align2clust.push_back(&PARAM_SUB_MAT);
+    align2clust.push_back(&PARAM_GAP_OPEN);
+    align2clust.push_back(&PARAM_GAP_EXTEND);
     align2clust.push_back(&PARAM_ADD_BACKTRACE);
     align2clust.push_back(&PARAM_ALIGNMENT_MODE);
     align2clust.push_back(&PARAM_MIN_SEQ_ID);
@@ -472,6 +477,7 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_INCLUDE_IDENTITY);
     align2clust.push_back(&PARAM_SORT_RESULTS);
     align2clust.push_back(&PARAM_PRELOAD_MODE);
+    align2clust.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     align2clust.push_back(&PARAM_THREADS);
     align2clust.push_back(&PARAM_COMPRESSED);
     align2clust.push_back(&PARAM_V);
@@ -479,6 +485,8 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_FILTER_CLUDB_FILE);
     align2clust.push_back(&PARAM_FILTER_SEQDB_FILE);
     align2clust.push_back(&PARAM_INCLUDE_ALIGN_FILES);
+    align2clust.push_back(&PARAM_DIAGONAL_MODE);
+    align2clust.push_back(&PARAM_ALIGN2CLUST_ALIGNER_MODE);
 
     // prefilter
     prefilter.push_back(&PARAM_SUB_MAT);
@@ -1131,6 +1139,7 @@ Parameters::Parameters():
     kmermatcher.push_back(&PARAM_USE_PARALLELISM);
     kmermatcher.push_back(&PARAM_NEED_WRITEBUFFER);
     kmermatcher.push_back(&PARAM_LINCLUST_VERSION);
+    kmermatcher.push_back(&PARAM_DIAGONAL_MODE);
 
     // kmermatcher
     kmersearch.push_back(&PARAM_SEED_SUB_MAT);
@@ -2145,7 +2154,7 @@ void Parameters::parseParameters(int argc, const char *pargv[], const Command &c
     }
 
     if (MMseqsMPI::isMaster()) {
-        Debug::setDebugLevel(verbosity);
+        Debug::setDebugLevel(MMseqsNode::isMaster() ? verbosity : std::min(verbosity, static_cast<int>(Debug::WARNING)));
     }
 
 #ifdef OPENMP
@@ -2325,6 +2334,11 @@ void Parameters::printTaxDbError(const std::string &filename, const std::vector<
     }
 }
 
+static bool isMissingInput(const std::string &file) {
+    FileUtil::refreshDirectory(file);
+    return file != "stdin" && FileUtil::fileExists(file.c_str()) == false && FileUtil::fileExists((file + ".dbtype").c_str()) == false;
+}
+
 void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const char** argv, bool isStartVar, bool isMiddleVar, bool isEndVar) {
     size_t fileIdx = 0;
     for (size_t dbIdx = 0; dbIdx < command.databases.size(); dbIdx++) {
@@ -2347,7 +2361,11 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     continue;
                 }
 
-                if (filenames[fileIdx] != "stdin" && FileUtil::fileExists((filenames[fileIdx]).c_str()) == false && FileUtil::fileExists((filenames[fileIdx] + ".dbtype").c_str()) == false) {
+                // wait for inputs written by another node
+                for (int second = 0; MMseqsNode::nodeCount > 1 && second < 120 && isMissingInput(filenames[fileIdx]); second++) {
+                    sleep(1);
+                }
+                if (isMissingInput(filenames[fileIdx])) {
                     regex_t regex;
                     compileRegex(&regex, "[a-zA-Z][a-zA-Z0-9+-.]*:\\/\\/");
                     int nomatch = regexec(&regex, filenames[fileIdx].c_str(), 0, NULL, 0);
@@ -2823,6 +2841,8 @@ void Parameters::setDefaults() {
     countTableScale = 0.1;
     includeAdjacency = true;
     adjIteration = 3;
+    diagonalMode = DIAGONAL_MODE_KMER;
+    align2clustAlignerMode = ALIGNER_MODE_SWIPE;
     alignerMode = ALIGNER_MODE_FARRAR;
     clustHash = false;
     linclustVersion = LINCLUST_VERSION2;

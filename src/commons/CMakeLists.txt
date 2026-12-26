@@ -30,6 +30,7 @@ set(commons_header_files
         commons/MemoryMapped.h
         commons/MemoryTracker.h
         commons/MMseqsMPI.h
+        commons/MMseqsNode.h
         commons/MultiParam.h
         commons/NucleotideMatrix.h
         commons/Orf.h
@@ -73,6 +74,7 @@ set(commons_source_files
         commons/MemoryMapped.cpp
         commons/MemoryTracker.cpp
         commons/MMseqsMPI.cpp
+        commons/MMseqsNode.cpp
         commons/MultiParam.cpp
         commons/NucleotideMatrix.cpp
         commons/Orf.cpp

@@ -1,4 +1,5 @@
 set(alignment_header_files
+        alignment/align2clust.h
         alignment/Alignment.h
         alignment/CompressedA3M.h
         alignment/EvalueComputation.h
@@ -20,7 +21,7 @@ set(alignment_header_files
 # included by the per-instruction-set wrappers below and are not translation units themselves.
 set(alignment_source_files
         alignment/Alignment.cpp
-        alignment/Align2clust.cpp
+        alignment/align2clust.cpp
         alignment/CompressedA3M.cpp
         alignment/Main.cpp
         alignment/Matcher.cpp

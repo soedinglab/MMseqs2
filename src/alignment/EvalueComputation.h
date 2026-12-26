@@ -24,6 +24,10 @@ public:
         return (logK + bitScore * std::log(2.0)) / evaluer.parameters().lambda;
     }
 
+    inline double getLambda() {
+        return evaluer.parameters().lambda;
+    }
+
     int minScore(double evalue, size_t qL) {
         // do log of evalue separately, to reduce the risk of overflow:
         double s = (std::log(evaluer.parameters().K * area(60, qL)) - std::log(evalue)) / evaluer.parameters().lambda;

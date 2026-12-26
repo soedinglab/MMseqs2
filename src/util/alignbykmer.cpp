@@ -61,9 +61,7 @@ int alignbykmer(int argc, const char **argv, const Command &command) {
         gapOpen = par.gapOpen.values.aminoacid();
         gapExtend = par.gapExtend.values.aminoacid();
     }
-    // Cost charged once per gap in the backtrace below, before gapExtend per gap residue.
-    // Amino-acid gaps cost gapOpen + (L - 1) * gapExtend, like the other amino-acid aligners
-    // and the E-value parameters; nucleotide gaps cost gapOpen + L * gapExtend, like ksw2.
+    // gaps cost gapOpen + (L - 1) * gapExtend for amino acids, gapOpen + L * gapExtend for nucleotides as ksw2
     const int gapOpenCost = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)
                             ? gapOpen : gapOpen - gapExtend;
     par.printParameters(command.cmd, argc, argv, *command.params);
