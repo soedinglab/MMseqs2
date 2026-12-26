@@ -34,6 +34,7 @@ unsigned int MMseqsNode::rank = 0;
 unsigned int MMseqsNode::nodeCount = 1;
 static std::string runId;
 static bool isRunIdMissing = false;
+static std::mutex progressMutex;
 
 void MMseqsNode::init() {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -181,6 +182,101 @@ static std::string gatherRunFiles(const std::string &prefix) {
     return content;
 }
 
+std::string MMseqsNode::removeOnceRead(const std::string &file, const std::string &content) {
+    publishRunFile(file + ".read." + SSTR(rank), content);
+    if (isMaster() == false) {
+        return "";
+    }
+    std::string nodeContents = gatherRunFiles(file + ".read.");
+    FileUtil::remove(file.c_str());
+    return nodeContents;
+}
+
+std::string MMseqsNode::barrier(const std::string &file, const std::string &content) {
+    publishRunFile(file + "." + SSTR(rank), content);
+    if (isMaster()) {
+        publishRunFile(file, gatherRunFiles(file + "."));
+    }
+    return waitForRunFile(file);
+}
+
+void MMseqsNode::addPhaseTime(std::string &phaseTimes, const std::string &phase, Timer &timer) {
+    double seconds = timer.getTimediff();
+    Debug(Debug::INFO) << "Time for " << phase << ": " << Timer::format(seconds) << "\n";
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%.3f", seconds);
+    phaseTimes += phase + "\t" + SSTR(rank) + "\t" + buffer + "\n";
+    timer.reset();
+}
+
+struct PhaseTime {
+    std::string phase;
+    size_t nodeCount;
+    unsigned int longestNode;
+    double longestSeconds;
+    double totalSeconds;
+};
+
+void MMseqsNode::printPhaseTimes(const std::string &phaseTimes) {
+    std::vector<PhaseTime> phases;
+    unsigned int previousNode = nodeCount;
+    size_t nextPhase = 0;
+    for (char *line = (char *) phaseTimes.c_str(); *line != '\0'; line = Util::skipLine(line)) {
+        const char *columns[3];
+        Util::getFieldsOfLine(line, columns, 3);
+        std::string phase(columns[0], columns[1] - 1);
+        unsigned int node = Util::fast_atoi<unsigned int>(columns[1]);
+        double seconds = strtod(columns[2], NULL);
+        if (node != previousNode) {
+            previousNode = node;
+            nextPhase = 0;
+        }
+        size_t i = 0;
+        while (i < phases.size() && phases[i].phase != phase) {
+            i++;
+        }
+        // insert after the preceding phase
+        if (i == phases.size()) {
+            i = nextPhase;
+            PhaseTime phaseTime = { phase, 0, node, seconds, 0 };
+            phases.insert(phases.begin() + i, phaseTime);
+        }
+        nextPhase = i + 1;
+        if (seconds > phases[i].longestSeconds) {
+            phases[i].longestNode = node;
+            phases[i].longestSeconds = seconds;
+        }
+        phases[i].nodeCount++;
+        phases[i].totalSeconds += seconds;
+    }
+    for (size_t i = 0; i < phases.size(); i++) {
+        if (phases[i].nodeCount > 1) {
+            Debug(Debug::INFO) << "Time for " << phases[i].phase << " on " << phases[i].nodeCount << " nodes: longest " << Timer::format(phases[i].longestSeconds)
+                               << " on node " << phases[i].longestNode << ", average " << Timer::format(phases[i].totalSeconds / phases[i].nodeCount) << "\n";
+        }
+    }
+}
+
+void MMseqsNode::printProgress(PrintedProgress &progress, size_t before, size_t after, size_t total) {
+    size_t from = std::min(before, total) * 1000 / std::max(total, (size_t) 1);
+    size_t to = std::min(after, total) * 1000 / std::max(total, (size_t) 1);
+    if (from >= to) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(progressMutex);
+    double seconds = progress.timer.getTimediff();
+    double lineSeconds = (to / 10 > progress.printedPermille / 10) ? 60 : 600;
+    if (to <= progress.printedPermille || (to < 1000 && seconds < progress.printedSeconds + lineSeconds)) {
+        return;
+    }
+    progress.printedPermille = to;
+    progress.printedSeconds = seconds;
+    const size_t barWidth = 65;
+    std::string bar(to * barWidth / 1000, '=');
+    bar.append(barWidth - bar.size(), ' ');
+    Debug(Debug::INFO) << "[" << bar << "] " << to / 10 << "." << to % 10 << "% " << progress.timer.lapProgress() << "\n";
+}
+
 std::string MMseqsNode::formatBytes(size_t bytes) {
     if (bytes < 1024) {
         return SSTR(bytes) + "B";
@@ -195,6 +291,125 @@ std::string MMseqsNode::formatBytes(size_t bytes) {
     char buffer[32];
     snprintf(buffer, sizeof(buffer), "%.1f%c", value, units[unit]);
     return buffer;
+}
+
+MMseqsNode::SplitQueue::SplitQueue(const std::string &name, size_t splitCount) : name(name), splitCount(splitCount), nextRound(0), splitsLeft(nodeCount, 0), nextNode((rank + 1) % nodeCount) {
+    for (size_t node = 0; node < nodeCount; node++) {
+        if (node != rank) {
+            splitsLeft[node] = getSplitCount(node);
+        }
+    }
+}
+
+size_t MMseqsNode::SplitQueue::getSplitCount(size_t node) const {
+    return splitCount / nodeCount + (getSplit(node, splitCount / nodeCount) < splitCount);
+}
+
+// reverse the node order in odd rounds
+size_t MMseqsNode::SplitQueue::getSplit(size_t node, size_t round) const {
+    return round * nodeCount + ((round % 2 == 0) ? node : nodeCount - 1 - node);
+}
+
+bool MMseqsNode::SplitQueue::takeSplit(size_t item) {
+    std::string file = name + "." + SSTR(item);
+    int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0 && errno == EEXIST) {
+        return false;
+    }
+    if (fd < 0 || write(fd, &rank, sizeof(rank)) != static_cast<ssize_t>(sizeof(rank)) || close(fd) != 0) {
+        Debug(Debug::ERROR) << "Cannot create " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return true;
+}
+
+size_t MMseqsNode::SplitQueue::takeNextSplit() {
+    for (; getSplit(rank, nextRound) < splitCount; nextRound++) {
+        if (takeSplit(getSplit(rank, nextRound))) {
+            return getSplit(rank, nextRound++);
+        }
+    }
+    for (size_t emptyNodes = 0; emptyNodes < nodeCount;) {
+        size_t node = nextNode;
+        nextNode = (nextNode + 1) % nodeCount;
+        if (splitsLeft[node] == 0) {
+            emptyNodes++;
+            continue;
+        }
+        emptyNodes = 0;
+        splitsLeft[node]--;
+        if (takeSplit(getSplit(node, splitsLeft[node]))) {
+            return getSplit(node, splitsLeft[node]);
+        }
+    }
+    return splitCount;
+}
+
+void MMseqsNode::SplitQueue::removeTakenSplitFiles() {
+    for (size_t round = 0; getSplit(rank, round) < splitCount; round++) {
+        FileUtil::remove((name + "." + SSTR(getSplit(rank, round))).c_str());
+    }
+}
+
+void MMseqsNode::reportUnusableLocalTmp(const std::string &reason) {
+    Debug(Debug::WARNING) << reason << ". Continuing without --local-tmp\n";
+}
+
+std::string MMseqsNode::checkLocalTmp(const std::string &localTmp, const std::string &dbFile) {
+    if (FileUtil::makeDir(localTmp.c_str()) == false && FileUtil::directoryExists(localTmp.c_str()) == false) {
+        Debug(Debug::ERROR) << "Cannot create local tmp dir " << localTmp << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    int fd = open(localTmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::string("it cannot be opened: ") + strerror(errno);
+    }
+    StorageType storage = getStorageType(fd);
+    struct stat localStat, dbStat;
+    bool isDbDevice = fstat(fd, &localStat) == 0 && stat(dbFile.c_str(), &dbStat) == 0 && localStat.st_dev == dbStat.st_dev;
+    close(fd);
+    if (storage != STORAGE_LOCAL_FLASH) {
+        return std::string("it is on ") + getStorageName(storage) + ", not local flash";
+    }
+    return isDbDevice ? "it is on the device of the database" : "";
+}
+
+std::string MMseqsNode::getLocalDevice(const std::string &dir) {
+    std::string device;
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat sb;
+    if (fd >= 0 && getStorageType(fd) == STORAGE_LOCAL_FLASH && fstat(fd, &sb) == 0) {
+        char host[256] = "";
+        gethostname(host, sizeof(host) - 1);
+        device = std::string(host) + ":" + SSTR((size_t) sb.st_dev);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return device;
+}
+
+size_t MMseqsNode::getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads, const std::string &localDirectory, size_t *localNodeCount) {
+    std::string localDevice = localDirectory.empty() ? "" : getLocalDevice(localDirectory);
+    std::string lineEnd = localDevice.empty() ? "\n" : "\t" + localDevice + "\n";
+    std::string nodeLimits = barrier(file, SSTR(memoryLimit) + ((threads > 0) ? "\t" + SSTR(threads) : "") + lineEnd);
+    size_t smallestLimit = memoryLimit;
+    size_t sameDevice = 0;
+    for (char *line = (char *) nodeLimits.c_str(); *line != '\0'; line = Util::skipLine(line)) {
+        const char *columns[2];
+        Util::getWordsOfLine(line, columns, 2);
+        if (threads > 0 && Util::fast_atoi<int>(columns[1]) != threads) {
+            Debug(Debug::ERROR) << "Run all nodes with the same --threads\n";
+            EXIT(EXIT_FAILURE);
+        }
+        smallestLimit = std::min(smallestLimit, Util::fast_atoi<size_t>(columns[0]));
+        char *end = Util::skipLine(line);
+        sameDevice += localDevice.empty() == false && static_cast<size_t>(end - line) >= lineEnd.size() && lineEnd.compare(0, std::string::npos, end - lineEnd.size(), lineEnd.size()) == 0;
+    }
+    if (localNodeCount != NULL) {
+        *localNodeCount = sameDevice;
+    }
+    return smallestLimit;
 }
 
 static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size_t firstKey, size_t keyCount) {

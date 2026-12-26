@@ -42,6 +42,13 @@ public:
     static inline bool isMaster() {
         return rank == MASTER;
     }
+    // with two or more nodes the master only clusters
+    static inline unsigned int getFirstAlignNode() {
+        return (nodeCount > 1) ? 1 : 0;
+    }
+
+    static void reportUnusableLocalTmp(const std::string &reason);
+    static std::string checkLocalTmp(const std::string &localTmp, const std::string &dbFile);
 
     class WaitWarning {
     public:
@@ -56,7 +63,43 @@ public:
 
     static void publishRunFile(const std::string &file, const std::string &content);
     static std::string waitForRunFile(const std::string &file);
+
+    static std::string barrier(const std::string &file, const std::string &content = "");
+    static std::string removeOnceRead(const std::string &file, const std::string &content = "");
+
+    // phase, rank and seconds
+    static void addPhaseTime(std::string &phaseTimes, const std::string &phase, Timer &timer);
+    static void printPhaseTimes(const std::string &phaseTimes);
+    struct PrintedProgress {
+        PrintedProgress() : printedPermille(0), printedSeconds(0) {}
+        Timer timer;
+        size_t printedPermille;
+        double printedSeconds;
+    };
+    static void printProgress(PrintedProgress &progress, size_t before, size_t after, size_t total);
     static std::string formatBytes(size_t bytes);
+
+    class SplitQueue {
+    public:
+        SplitQueue(const std::string &name, size_t splitCount);
+        size_t takeNextSplit();
+        void removeTakenSplitFiles();
+        size_t getSplitCount(size_t node) const;
+
+    private:
+        bool takeSplit(size_t item);
+        size_t getSplit(size_t node, size_t round) const;
+
+        const std::string name;
+        const size_t splitCount;
+        size_t nextRound;
+        std::vector<size_t> splitsLeft;
+        size_t nextNode;
+    };
+
+    // host:device of a directory on local flash, empty otherwise
+    static std::string getLocalDevice(const std::string &dir);
+    static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodeCount = NULL);
     static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
                                         const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());
     static void gatherRepresentativeIndex(const std::string &db);
