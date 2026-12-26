@@ -278,7 +278,7 @@ int doswap(Parameters& par, bool isGeneralMode) {
 			}
                     } else {
                         hit_t hit = QueryMatcher::parsePrefilterHit(data);
-                        hit.diagonal = static_cast<unsigned short>(static_cast<short>(hit.diagonal) * -1);
+                        hit.diagonal = -hit.diagonal;
                         curRes.emplace_back(hit.seqId, hit.prefScore, 0, 0, 0, -static_cast<float>(hit.prefScore), hit.diagonal, 0, 0, 0, 0, 0, 0, "");
                     }
                     char *nextLine = Util::skipLine(data);

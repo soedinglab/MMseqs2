@@ -391,7 +391,7 @@ std::pair<hit_t*, size_t> QueryMatcher::getResult(CounterResult * results,
     for (size_t i = 0; i < resultSize && currentHits < maxHitsPerQuery; i++) {
         const DBLocalId seqIdCurr = results[i].id;
         const unsigned int scoreCurr = results[i].count;
-        const unsigned int diagCurr = results[i].diagonal;
+        const int diagCurr = static_cast<short>(results[i].diagonal);
 
         bool aboveThreshold = scoreCurr >= thr;
         bool isNotQueryId = (id != seqIdCurr);
