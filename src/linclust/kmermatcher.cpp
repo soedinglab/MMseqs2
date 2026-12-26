@@ -2203,14 +2203,18 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     Debug(Debug::INFO) << "\n";
     float kmersPerSequenceScale = (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) ?
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
-    size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
-    for (size_t i = 0; i < seedMembers.size(); i++) {
-        totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
-    }
-    if (par.diagonalMode != Parameters::DIAGONAL_MODE_KMER) {
-        runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+    if (isLinfinity) {
+        kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, kmersPerSequenceScale);
     } else {
-        runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        for (size_t i = 0; i < seedMembers.size(); i++) {
+            totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        }
+        if (par.diagonalMode != Parameters::DIAGONAL_MODE_KMER) {
+            runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        } else {
+            runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        }
     }
     if (adjSubMat != subMat) {
         delete adjSubMat;
@@ -2386,10 +2390,6 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
 
     MemoryMapped indexMap;
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
-    if (isLinfinity) {
-        Debug(Debug::ERROR) << "Database " << par.db1 << " is a linfinity database (--createdb-mode 3), which this command does not support\n";
-        EXIT(EXIT_FAILURE);
-    }
     DBReader<DBKeyType> *seqDbrPtr;
     if (isLinfinity) {
         seqDbrPtr = new DBReader<DBKeyType>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);

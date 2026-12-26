@@ -628,6 +628,9 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                                                 size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
                                                 const std::vector<size_t> &readChunkOffsets, const KmerSource &source, bool onlyCountTableKmers = false);
 
+template <typename T, bool includeAdjacency, typename L>
+void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit, float kmersPerSequenceScale);
+
 #undef SIZE_T_MAX
 
 
