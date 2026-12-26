@@ -1900,6 +1900,13 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
 
     // creates the folder
     const std::string localTmpReason = par.localTmp.empty() ? "" : MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
+    if (par.s3Tmp.empty() == false) {
+        if (par.localTmp.empty()) {
+            Debug(Debug::ERROR) << "Cannot use --s3-tmp without --local-tmp\n";
+            EXIT(EXIT_FAILURE);
+        }
+        S3Client::init(par.s3Tmp, par.localTmp, par.threads);
+    }
 
     KmerExchange kmerExchange;
     kmerExchange.db = par.db1;

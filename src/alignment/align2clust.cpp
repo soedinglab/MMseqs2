@@ -2775,6 +2775,9 @@ int align2clust(int argc, const char **argv, const Command &command) {
         }
         return align2clustLinfinity(par);
     }
+    if (par.s3Tmp.empty() == false) {
+        Debug(Debug::WARNING) << "--s3-tmp is only used with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") and is ignored\n";
+    }
 
     Timer timer;
     timer.reset();

@@ -1,10 +1,14 @@
 #include "FileUtil.h"
 #include "Parameters.h"
 #include "DBReader.h"
+#include "S3Client.h"
 
 int rmdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
+    if (par.s3Tmp.empty() == false) {
+        S3Client::init(par.s3Tmp, par.localTmp, par.threads);
+    }
     DBReader<DBKeyType>::removeDb(par.db1);
     return EXIT_SUCCESS;
 }

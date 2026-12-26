@@ -2637,6 +2637,9 @@ static uint64_t *getSingletonBits(const AssignedKeys &assigned, size_t firstKey,
 int align2clustLinfinity(Parameters &par) {
     DBReader<DBKeyType> seqDbr(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
     seqDbr.open(DBReader<DBKeyType>::NOSORT);
+    if (par.s3Tmp.empty() == false) {
+        S3Client::init(par.s3Tmp, par.localTmp, par.threads);
+    }
     size_t representatives = 0;
     size_t representativeResidues = 0;
     for (size_t range = 0; range < seqDbr.getIndexSize(); range++) {
