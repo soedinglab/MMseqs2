@@ -22,6 +22,8 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <fstream>      // std::ifstream
+#include <mutex>
+#include <condition_variable>
 
 #define FMT_HEADER_ONLY 1
 #include <fmt/fmt/core.h>
@@ -677,6 +679,27 @@ size_t Util::computeMemory(size_t limit) {
         memoryLimit -= MemoryTracker::getSize();
     }
     return memoryLimit;
+}
+
+static std::mutex reservedMemoryMutex;
+// never freed, threads may still wait at exit
+static std::condition_variable &reservedMemoryReleased = *new std::condition_variable();
+static size_t reservedMemory = 0;
+
+void Util::reserveMemory(size_t bytes, size_t memoryLimit) {
+    std::unique_lock<std::mutex> lock(reservedMemoryMutex);
+    while (reservedMemory != 0 && reservedMemory + bytes > memoryLimit) {
+        reservedMemoryReleased.wait(lock);
+    }
+    reservedMemory += bytes;
+}
+
+void Util::releaseMemory(size_t bytes) {
+    {
+        std::lock_guard<std::mutex> lock(reservedMemoryMutex);
+        reservedMemory -= bytes;
+    }
+    reservedMemoryReleased.notify_all();
 }
 
 template<> std::string SSTR(char x) { return std::string(1, x); }

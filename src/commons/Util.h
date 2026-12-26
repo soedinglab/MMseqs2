@@ -404,5 +404,8 @@ public:
     }
 
     static size_t computeMemory(size_t limit);
+
+    static void reserveMemory(size_t bytes, size_t memoryLimit);
+    static void releaseMemory(size_t bytes);
 };
 #endif
