@@ -3,21 +3,42 @@
 #include "FileUtil.h"
 #include "Util.h"
 #include "Debug.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <unistd.h>
 
+static int openInput(const char *fileName, size_t &size) {
+    int fd = FileUtil::openSharedFd(fileName, O_RDONLY);
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) {
+        Debug(Debug::ERROR) << "Cannot read " << fileName << ": " << strerror(errno) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    size = S_ISREG(sb.st_mode) ? sb.st_size : SIZE_MAX;
+    return fd;
+}
+
 namespace KSEQFILE {
-    KSEQ_INIT(int, read)
+    static ssize_t readInput(KSeqFile::InputFile *file, char *buffer, int length) {
+        if (file->fileSize == SIZE_MAX) {
+            return read(file->fd, buffer, length);
+        }
+        size_t size = std::min((size_t) length, file->fileSize - file->offset);
+        FileUtil::preadAll(file->fd, file->fileName.c_str(), buffer, size, file->offset);
+        file->offset += size;
+        return size;
+    }
+    KSEQ_INIT(KSeqFile::InputFile*, readInput)
 }
 
 KSeqFile::KSeqFile(const char* fileName, size_t start, size_t end) : end(end) {
-    file = FileUtil::openFileOrDie(fileName, "r", true);
-    seq = (void*) KSEQFILE::kseq_init(fileno(file));
+    file.fd = openInput(fileName, file.fileSize);
+    file.fileName = fileName;
+    file.offset = start;
+    seq = (void*) KSEQFILE::kseq_init(&file);
     type = KSEQ_FILE;
     if (start > 0) {
-        if (lseek(fileno(file), start, SEEK_SET) != (off_t) start) {
-            Debug(Debug::ERROR) << "Cannot seek in file " << fileName << "\n";
-            EXIT(EXIT_FAILURE);
-        }
         KSEQFILE::kseq_t* s = (KSEQFILE::kseq_t*) seq;
         s->f->cur_buf_pos = start;
         int c;
@@ -27,8 +48,14 @@ KSeqFile::KSeqFile(const char* fileName, size_t start, size_t end) : end(end) {
 
 bool KSeqFile::ReadEntry() {
     KSEQFILE::kseq_t* s = (KSEQFILE::kseq_t*) seq;
-    if (KSEQFILE::kseq_read(s) < 0 || s->headerOffset - 1 > end)
+    int64_t result = KSEQFILE::kseq_read(s);
+    if (ks_err(s->f)) {
+        Debug(Debug::ERROR) << "Cannot read " << file.fileName << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (result < 0 || s->headerOffset - 1 > end) {
         return false;
+    }
     entry.headerOffset = s->headerOffset;
     entry.sequenceOffset = s->sequenceOffset;
     entry.newlineCount = s->newlineCount;
@@ -42,8 +69,8 @@ bool KSeqFile::ReadEntry() {
 
 KSeqFile::~KSeqFile() {
     kseq_destroy((KSEQFILE::kseq_t*)seq);
-    if (fclose(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close KSeq input file\n";
+    if (close(file.fd) != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << file.fileName << "\n";
         EXIT(EXIT_FAILURE);
     }
 }
@@ -80,14 +107,8 @@ namespace KSEQGZIP {
     KSEQ_INIT(gzFile, gzread)
 }
 
-KSeqGzip::KSeqGzip(const char* fileName) {
-    if(FileUtil::fileExists(fileName) == false) {
-        errno = ENOENT;
-        perror(fileName);
-        EXIT(EXIT_FAILURE);
-    }
-
-    file = gzopen(fileName, "r");
+KSeqGzip::KSeqGzip(const char* fileName) : fileName(fileName) {
+    file = gzdopen(FileUtil::openSharedFd(fileName, O_RDONLY), "r");
     if(file == NULL) {
         perror(fileName); EXIT(EXIT_FAILURE);
     }
@@ -98,8 +119,17 @@ KSeqGzip::KSeqGzip(const char* fileName) {
 
 bool KSeqGzip::ReadEntry() {
     KSEQGZIP::kseq_t* s = (KSEQGZIP::kseq_t*) seq;
-    if (KSEQGZIP::kseq_read(s) < 0)
+    int64_t result = KSEQGZIP::kseq_read(s);
+    // gzread takes a truncated file as end of input
+    int error = Z_OK;
+    const char *message = gzerror(file, &error);
+    if (ks_err(s->f) || error != Z_OK) {
+        Debug(Debug::ERROR) << "Cannot read " << fileName << ": " << message << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (result < 0) {
         return false;
+    }
 
     entry.name = s->name;
     entry.comment = s->comment;
@@ -124,7 +154,7 @@ namespace KSEQBZIP {
     KSEQ_INIT(BZFILE *, BZ2_bzread)
 }
 
-KSeqBzip::KSeqBzip(const char* fileName) {
+KSeqBzip::KSeqBzip(const char* fileName) : fileName(fileName) {
     if(FileUtil::fileExists(fileName) == false) {
         errno = ENOENT;
         perror(fileName);
@@ -142,8 +172,14 @@ KSeqBzip::KSeqBzip(const char* fileName) {
 
 bool KSeqBzip::ReadEntry() {
     KSEQBZIP::kseq_t* s = (KSEQBZIP::kseq_t*) seq;
-    if (KSEQBZIP::kseq_read(s) < 0)
+    int64_t result = KSEQBZIP::kseq_read(s);
+    if (ks_err(s->f)) {
+        Debug(Debug::ERROR) << "Cannot read " << fileName << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (result < 0) {
         return false;
+    }
 
     entry.name = s->name;
     entry.comment = s->comment;
@@ -174,20 +210,31 @@ namespace KSEQZSTD {
                 } else if (file->outputEnd == SIZE_MAX) {
                     readSize = 0;
                 }
-                file->input.size = fread((void*) file->input.src, sizeof(char), readSize, file->file);
+                readSize = std::min(readSize, file->fileSize - file->position);
+                if (file->fileSize == SIZE_MAX) {
+                    ssize_t bytes = read(file->fd, (char *) file->input.src, readSize);
+                    if (bytes < 0) {
+                        Debug(Debug::ERROR) << "Cannot read " << file->fileName << ": " << strerror(errno) << "\n";
+                        EXIT(EXIT_FAILURE);
+                    }
+                    readSize = bytes;
+                } else {
+                    FileUtil::preadAll(file->fd, file->fileName.c_str(), (char *) file->input.src, readSize, file->position);
+                }
+                file->input.size = readSize;
                 file->input.pos = 0;
                 file->position += file->input.size;
-                if (file->input.size == 0 && file->toRead == 0 && ferror(file->file) == 0) {
+                if (file->input.size == 0 && file->toRead == 0) {
                     break;
                 }
             }
             file->toRead = ZSTD_decompressStream(file->dstream, &output, &file->input);
             if (ZSTD_isError(file->toRead)) {
-                Debug(Debug::ERROR) << "ZSTD_decompressStream " << ZSTD_getErrorName(file->toRead) << "\n";
+                Debug(Debug::ERROR) << "Cannot read " << file->fileName << ": " << ZSTD_getErrorName(file->toRead) << "\n";
                 EXIT(EXIT_FAILURE);
             }
             if (file->input.size == 0 && output.pos == 0) {
-                Debug(Debug::ERROR) << "Cannot read truncated zstd input\n";
+                Debug(Debug::ERROR) << "Cannot read " << file->fileName << ": it ends inside a zstd frame\n";
                 EXIT(EXIT_FAILURE);
             }
             if (file->outputEnd == SIZE_MAX && file->position >= file->end && file->input.pos == file->input.size && file->toRead == 0) {
@@ -199,20 +246,52 @@ namespace KSEQZSTD {
     }
 
     KSEQ_INIT(KSeqZstd::ZstdFile*, zstdread)
+
+    static size_t findFrame(int fd, const char *fileName, size_t fileSize, size_t pos, size_t limit) {
+        limit = std::min(limit, fileSize);
+        size_t scanBytes = 1024 * 1024;
+        std::vector<char> buffer(scanBytes + 4 * sizeof(uint32_t));
+        for (; pos < limit; pos += scanBytes) {
+            size_t bytes = std::min(buffer.size(), fileSize - pos);
+            FileUtil::preadAll(fd, fileName, buffer.data(), bytes, pos);
+            for (size_t i = 0; i < scanBytes && pos + i < limit && i + 4 * sizeof(uint32_t) <= bytes; i++) {
+                uint32_t header[4];
+                memcpy(header, buffer.data() + i, sizeof(header));
+                if (header[0] != ZSTD_MAGIC_SKIPPABLE_START || header[1] != 4 || header[3] != ZSTD_MAGICNUMBER) {
+                    continue;
+                }
+                size_t next = pos + i + 3 * sizeof(uint32_t) + header[2];
+                uint32_t nextHeader[2] = {0, 0};
+                if (next + sizeof(nextHeader) <= fileSize) {
+                    FileUtil::preadAll(fd, fileName, (char *) nextHeader, sizeof(nextHeader), next);
+                }
+                if (next == fileSize || (nextHeader[0] == ZSTD_MAGIC_SKIPPABLE_START && nextHeader[1] == 4)) {
+                    return pos + i;
+                }
+            }
+        }
+        return limit;
+    }
 }
 
 KSeqZstd::KSeqZstd(const char* fileName, size_t start, size_t end) {
-    file.file = FileUtil::openFileOrDie(fileName, "r", true);
-    if (start > 0 && fseek(file.file, start, SEEK_SET) != 0) {
-        Debug(Debug::ERROR) << "Cannot seek in file " << fileName << "\n";
-        EXIT(EXIT_FAILURE);
+    file.fd = openInput(fileName, file.fileSize);
+    file.fileName = fileName;
+    // read the pzstd frames that start in [start, end)
+    if (start > 0) {
+        start = KSEQZSTD::findFrame(file.fd, fileName, file.fileSize, start, end);
+    }
+    if (end != SIZE_MAX && start < end) {
+        end = KSEQZSTD::findFrame(file.fd, fileName, file.fileSize, end, SIZE_MAX);
     }
     file.dstream = ZSTD_createDStream();
     if (file.dstream == NULL) {
         Debug(Debug::ERROR) << "ZSTD_createDStream() error\n";
         EXIT(EXIT_FAILURE);
     }
-    file.input.src = malloc(ZSTD_DStreamInSize());
+    void *input = malloc(ZSTD_DStreamInSize());
+    Util::checkAllocation(input, "Can not allocate input memory in KSeqZstd");
+    file.input.src = input;
     file.input.size = 0;
     file.input.pos = 0;
     file.toRead = 0;
@@ -249,8 +328,8 @@ KSeqZstd::~KSeqZstd() {
     kseq_destroy((KSEQZSTD::kseq_t*)seq);
     ZSTD_freeDStream(file.dstream);
     free((void*) file.input.src);
-    if (fclose(file.file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close KSeq input file\n";
+    if (close(file.fd) != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << file.fileName << "\n";
         EXIT(EXIT_FAILURE);
     }
 }
