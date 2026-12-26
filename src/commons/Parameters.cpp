@@ -174,7 +174,7 @@ Parameters::Parameters():
         PARAM_INCLUDE_ADJACENCY(PARAM_INCLUDE_ADJACENCY_ID, "--include-adjacency", "Include adjacency based center swapping", "Include adjacency based center swapping", typeid(bool), (void *) &includeAdjacency, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NUM_ADJACENCY(PARAM_NUM_ADJACENCY_ID, "--num-adjacency", "Number of adjacency based center swapping", "Number of adjacency based center swapping", typeid(int), (void *) &adjIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_LINCLUST_ITERATIONS(PARAM_LINCLUST_ITERATIONS_ID, "--linclust-iterations", "Linclust iterations", "Number of linclust2 rounds, round 2 reclusters the round 1 representatives with spaced k-mers and 0.1 more --kmer-per-seq-scale (1 from --min-seq-id 0.7 and for nucleotides)", typeid(int), (void *) &linclustIterations, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: diagonal of the k-mer match or prefilter hit\n1: best diagonal of an ungapped scan (linclust2 uses 1 for proteins)", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: diagonal of the k-mer match or prefilter hit\n1: best diagonal of an ungapped scan (linclust2 and lin8clust use 1 for proteins)", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGN2CLUST_ALIGNER_MODE(PARAM_ALIGN2CLUST_ALIGNER_MODE_ID, "--align2clust-aligner-mode", "Align2clust aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: forward pass and traceback of several targets at once (SWIPE), also the seed extensions of the representative targets", typeid(int), (void *) &align2clustAlignerMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGNER_MODE(PARAM_ALIGNER_MODE_ID, "--aligner-mode", "Aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: SWIPE forward pass for full batches of targets, then the same backward pass and traceback as 0", typeid(int), (void *) &alignerMode, "^[0-1]$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_KMER_POS_FILTER(PARAM_KMER_POS_FILTER_ID, "--kmer-pos-filter", "K-mer position filter", "Drop k-mer matches whose diagonal cannot reach the coverage", typeid(bool), (void *) &kmerPosFilter, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
@@ -187,6 +187,7 @@ Parameters::Parameters():
         PARAM_CLUSTER_VERSION(PARAM_CLUSTER_VERSION_ID, "--cluster-version", "Cluster version", "Cluster version: 1: Cluster1, 2: Cluster2", typeid(int), (void *) &clusterVersion, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         // workflow
         PARAM_RUNNER(PARAM_RUNNER_ID, "--mpi-runner", "MPI runner", "Use MPI on compute cluster with this MPI command (e.g. \"mpirun -np 42\")", typeid(std::string), (void *) &runner, "", MMseqsParameter::COMMAND_COMMON | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_NODE_RUNNER(PARAM_NODE_RUNNER_ID, "--node-runner", "Node runner", "Command that starts one process per node for the multi-node steps of linfinity databases (--createdb-mode 3, e.g. \"srun --wait=0 --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64\")", typeid(std::string), (void *) &nodeRunner, "", MMseqsParameter::COMMAND_COMMON | MMseqsParameter::COMMAND_EXPERT),
         PARAM_REUSELATEST(PARAM_REUSELATEST_ID, "--force-reuse", "Force restart with latest tmp", "Reuse tmp filse in tmp/latest folder ignoring parameters and version changes", typeid(bool), (void *) &reuseLatest, "", MMseqsParameter::COMMAND_COMMON | MMseqsParameter::COMMAND_EXPERT),
         // search workflow
         PARAM_NUM_ITERATIONS(PARAM_NUM_ITERATIONS_ID, "--num-iterations", "Search iterations", "Number of iterative profile search iterations", typeid(int), (void *) &numIterations, "^[1-9]{1}[0-9]*$", MMseqsParameter::COMMAND_PROFILE),
@@ -374,6 +375,8 @@ Parameters::Parameters():
 
         // onlyverbosity
     onlyverbosity.push_back(&PARAM_V);
+
+    rmdb.push_back(&PARAM_V);
 
     // verbandcompression
     verbandcompression.push_back(&PARAM_COMPRESSED);
@@ -1576,6 +1579,20 @@ Parameters::Parameters():
     // easylinclustworkflow
     easylinclustworkflow = combineList(linclustworkflow, createdb);
 
+    // lin8clust workflow
+    lin8clustworkflow = removeParameter(linclustworkflow, PARAM_RUNNER);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_ALIGNER_MODE);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_LINCLUST_VERSION);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_KMER_POS_FILTER);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_INCLUDE_COUNTTABLE);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_NUM_COUNTS);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_USE_PARALLELISM);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_SWITCH_CONSENSUS_REP);
+    lin8clustworkflow.push_back(&PARAM_NODE_RUNNER);
+
+    // easylin8clustworkflow
+    easylin8clustworkflow = combineList(lin8clustworkflow, createdb);
+
     // clustering workflow
     clusterworkflow = combineList(prefilter, align);
     clusterworkflow = combineList(clusterworkflow, rescorediagonal);
@@ -2671,6 +2688,7 @@ void Parameters::setDefaults() {
     } else {
         runner = "";
     }
+    nodeRunner = "";
     reuseLatest = false;
     // Clustering workflow
     removeTmpFiles = false;

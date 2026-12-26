@@ -25,7 +25,7 @@ Keep posted about MMseqs2 updates by following [Martin](https://bsky.app/profile
 ## Installation
 MMseqs2 can be used by [compiling from source](https://github.com/soedinglab/MMseqs2/wiki#installation), downloading a statically compiled binary at [mmseqs.com/latest](https://mmseqs.com/latest), using [Homebrew](https://github.com/Homebrew/brew), [conda](https://github.com/conda-forge/miniforge) or [Docker](https://github.com/moby/moby).
 
-When compiling from source, pass `-DMMSEQS_INT64_IDS=1` to CMake to build MMseqs2 with 64-bit internal sequence/database IDs instead of the default 32-bit IDs.
+When compiling from source, pass `-DMMSEQS_INT64_IDS=1` to CMake to build MMseqs2 with 64-bit internal sequence/database IDs instead of the default 32-bit IDs. `--createdb-mode 3` (linfinity) needs 64-bit IDs.
 
     # install by brew
     brew install mmseqs2
@@ -150,6 +150,17 @@ Make sure that MMseqs2 was compiled with MPI by using the `-DHAVE_MPI=1` flag (`
 To search with multiple servers, call the `search` or `cluster` workflow with the MPI command exported in the RUNNER environment variable. The databases and temporary folder have to be shared between all nodes (e.g. through NFS):
 
     RUNNER="mpirun -pernode -np 42" mmseqs search queryDB targetDB resultDB tmp
+
+### Clustering billions of sequences on many nodes (lin8clust)
+`easy-lin8clust` and `lin8clust` run the steps of `linclust --linclust-version 2` (`clusthashfast`, `kmermatcher`, `align2clust` and `mergeclusters`) on one or many nodes. They cluster protein and nucleotide sequences. The nodes exchange data only through files, so the database, the temporary folder and the output have to be on storage shared by all nodes.
+
+Inside a SLURM allocation, pass the command that starts one task per node with `--node-runner`. `srun` steps do not inherit `--cpus-per-task`, so give `-c`:
+
+    mmseqs easy-lin8clust *.fasta result /shared/tmp --node-runner "srun --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64"
+
+Without `--node-runner` everything runs on one node. Each node writes its own part of the result: `result_cluster.tsv.<node>` and `result_rep_seq.fasta.<node>` are the parts of one table and one FASTA file. A cluster and its representative sequence can be in the parts of different nodes.
+
+Pass `--local-tmp` a folder on node-local flash, such as an NVMe drive, to keep the temporary files that each node reads often there instead of on the shared storage. Do not point it to a network volume.
 
 ## Contributors
 

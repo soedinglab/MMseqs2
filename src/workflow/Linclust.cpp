@@ -19,7 +19,7 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->clustHash = true;
 }
 
-void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide) {
+void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide, bool isLinfinity) {
     const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
     if (par.PARAM_KMER_PER_SEQ_SCALE.wasSet == false) {
         par.kmersPerSequenceScale.values.nucleotide(0.1f);
@@ -32,6 +32,9 @@ void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide) {
         } else if (isNucleotide) {
             par.includeAdjacency = false;
             par.adjIteration = 0;
+        } else if (isLinfinity) {
+            // more adjacency to make up for no count table
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
         } else {
             par.adjIteration = (par.seqIdThr <= 0.5f) ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
         }
@@ -67,6 +70,15 @@ void setLinclust2SecondIterationParameters(Parameters &par) {
 void setLinclustClusthashParameters(Parameters &par, bool isLinclust2) {
     par.seqIdThr = isLinclust2 ? std::max(0.9f, (1.0f + par.seqIdThr) / 2.0f) : std::max(0.9f, par.seqIdThr);
     par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+}
+
+void setLinclustDefaultClusterMode(Parameters &par) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (nonSymetric) {
+        par.clusteringMode = Parameters::GREEDY_MEM;
+    } else {
+        par.clusteringMode = Parameters::SET_COVER;
+    }
 }
 
 int linclust(int argc, const char **argv, const Command& command) {
@@ -152,11 +164,7 @@ int linclust(int argc, const char **argv, const Command& command) {
 
     const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
     if (clusterModeSet == false){
-        if (nonSymetric) {
-            par.clusteringMode = Parameters::GREEDY_MEM;
-        } else {
-            par.clusteringMode = Parameters::SET_COVER;
-        }
+        setLinclustDefaultClusterMode(par);
         std::string cluMode = (par.clusteringMode==Parameters::GREEDY_MEM) ? "GREEDY MEM" : "SET COVER";
         Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
     }
@@ -172,7 +180,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (isLinclust2) {
-        setLinclust2AutomagicParameters(par, isNucleotide);
+        setLinclust2AutomagicParameters(par, isNucleotide, false);
     }
 
     if (kmerSizeWasSet == false) {
@@ -191,7 +199,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     
     if (DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) {
-        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") cannot be clustered with linclust.\n";
+        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") cannot be clustered with linclust. Use lin8clust instead.\n";
         EXIT(EXIT_FAILURE);
     }
 
