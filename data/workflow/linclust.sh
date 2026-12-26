@@ -74,32 +74,38 @@ if [ "$LINCLUST_MODULE" = "linclust2" ]; then
     fi
 
     # 3. Refinement pass: re-cluster representative sequences
-    if notExists "${TMP_PATH}/input_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        "$MMSEQS" createsubdb "$CLUDB" "$INPUT" "${TMP_PATH}/input_rep" ${VERBOSITY} --subdb-mode 1 \
-            || fail "createsubdb (representatives) died"
-    fi
+    if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
+        if notExists "${TMP_PATH}/input_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            "$MMSEQS" createsubdb "$CLUDB" "$INPUT" "${TMP_PATH}/input_rep" ${VERBOSITY} --subdb-mode 1 \
+                || fail "createsubdb (representatives) died"
+        fi
 
-    if notExists "${TMP_PATH}/pref_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \
-            || fail "kmermatcher (representatives) died"
-    fi
+        if notExists "${TMP_PATH}/pref_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \
+                || fail "kmermatcher (representatives) died"
+        fi
 
-    if notExists "${TMP_PATH}/clu_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        $RUNNER "$MMSEQS" align2clust "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" \
-            ${ALIGN2CLUST_PAR} \
-            --filter-cludb-file "$CLUDB" \
-            --filter-seqdb-file "$SOURCE" \
-            || fail "align2clust (representatives) died"
-    fi
+        if notExists "${TMP_PATH}/clu_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            $RUNNER "$MMSEQS" align2clust "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" \
+                ${ALIGN2CLUST_PAR} \
+                --filter-cludb-file "$CLUDB" \
+                --filter-seqdb-file "$SOURCE" \
+                || fail "align2clust (representatives) died"
+        fi
 
-    if notExists "$2.dbtype"; then
+        if notExists "$2.dbtype"; then
+            # shellcheck disable=SC2086
+            "$MMSEQS" mergeclusters "$SOURCE" "$2" \
+                "$CLUDB" "${TMP_PATH}/clu_rep" $MERGECLU_PAR \
+                || fail "mergeclusters died"
+        fi
+    elif notExists "$2.dbtype"; then
         # shellcheck disable=SC2086
-        "$MMSEQS" mergeclusters "$SOURCE" "$2" \
-            "$CLUDB" "${TMP_PATH}/clu_rep" $MERGECLU_PAR \
-            || fail "mergeclusters died"
+        "$MMSEQS" mvdb "$CLUDB" "$2" ${VERBOSITY} \
+            || fail "mvdb (first round clustering) died"
     fi
 
     # Expose alignment results (only produced when --include-align-files is set).

@@ -611,6 +611,7 @@ public:
     float countTableScale;
     bool includeAdjacency;
     int adjIteration;
+    int linclustIterations;
     int diagonalMode;
     int align2clustAlignerMode;
     int alignerMode;
@@ -985,6 +986,7 @@ public:
     PARAMETER(PARAM_NUM_COUNTS)
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
+    PARAMETER(PARAM_LINCLUST_ITERATIONS)
     PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_ALIGN2CLUST_ALIGNER_MODE)
     PARAMETER(PARAM_ALIGNER_MODE)

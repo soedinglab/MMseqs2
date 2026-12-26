@@ -184,11 +184,14 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
         cmd.addVariable("CLUSTER_PAR", par.createParameterString(par.clust).c_str());
         cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());
-        
-        par.spacedKmer = true;
-        par.kmersPerSequenceScale = 0.1;
-        cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
-        
+        cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
+
+        if (par.linclustIterations > 1) {
+            par.spacedKmer = true;
+            par.kmersPerSequenceScale = 0.1;
+            cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
+        }
+
         par.spacedKmer = prevspacedKmer;
         par.maskMode = prevmaskMode;
     }
