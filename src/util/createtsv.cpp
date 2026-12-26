@@ -124,8 +124,9 @@ int createtsv(int argc, const char **argv, const Command &command) {
             while (*data != '\0') {
                 if(targetColumn != SIZE_T_MAX){
                     size_t foundElements = Util::getWordsOfLine(data, columnPointer, 255);
-                    if (foundElements < targetColumn) {
+                    if (foundElements <= targetColumn) {
                         Debug(Debug::WARNING) << "Not enough columns!" << "\n";
+                        data = Util::skipLine(data);
                         continue;
                     }
                     Util::parseKey(columnPointer[targetColumn], dbKey);
@@ -141,6 +142,7 @@ int createtsv(int argc, const char **argv, const Command &command) {
                         targetData = targetDB->getData(targetIndex, thread_idx);
                         if (targetData == NULL) {
                             Debug(Debug::WARNING) << "Invalid header entry in query " << queryKey << " and target " << targetKey << "!\n";
+                            data = Util::skipLine(data);
                             continue;
                         }
                         if (par.fullHeader) {
