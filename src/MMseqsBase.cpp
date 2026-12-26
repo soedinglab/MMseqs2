@@ -4,9 +4,9 @@
 #include "DownloadDatabase.h"
 
 #ifdef MMSEQS_INT64_IDS
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16-64";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17-64";
 #else
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17";
 #endif
 
 Parameters& par = Parameters::getInstance();

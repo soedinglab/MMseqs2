@@ -32,7 +32,7 @@ threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
 
 template <typename T>
 DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T lastKey,
-        int dbType, unsigned int maxSeqLen, int threads) :
+        int dbType, size_t maxSeqLen, int threads) :
         threads(threads), dataMode(USE_INDEX), dataFileName(NULL), indexFileName(NULL),
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
         maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), index(index), sortedByOffset(true),
@@ -220,7 +220,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
         dstream = new ZSTD_DStream*[threads];
         for(int i = 0; i < threads; i++){
             // allocated buffer
-            compressedBufferSizes[i] = std::max(maxSeqLen+2, 1024u);
+            compressedBufferSizes[i] = std::max(maxSeqLen+2, (size_t) 1024);
             compressedBuffers[i] = (char*) malloc(compressedBufferSizes[i]);
             incrementMemory(compressedBufferSizes[i]);
             if(compressedBuffers[i]==NULL){
@@ -850,7 +850,8 @@ char* DBReader<DBKeyType>::serialize(const DBReader<DBKeyType> &idx) {
     p += sizeof(DBKeyType);
     memcpy(p, &idx.dbtype, sizeof(int));
     p += sizeof(int);
-    memcpy(p, &idx.maxSeqLen, sizeof(unsigned int));
+    unsigned int maxSeqLen = idx.maxSeqLen;
+    memcpy(p, &maxSeqLen, sizeof(unsigned int));
     p += sizeof(unsigned int);
     memcpy(p, idx.index, idx.size * sizeof(DBReader<DBKeyType>::Index));
     p += idx.size * sizeof(DBReader<DBKeyType>::Index);

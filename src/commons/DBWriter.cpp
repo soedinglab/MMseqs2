@@ -486,8 +486,7 @@ void DBWriter::writeIndexEntryToFile(FILE *outFile, char *buff1, DBReader<DBKeyT
     size_t currOffset = index.offset;
     tmpBuff = Itoa::u64toa_sse2(currOffset, tmpBuff);
     *(tmpBuff-1) = '\t';
-    uint32_t sLen = index.length;
-    tmpBuff = Itoa::u32toa_sse2(sLen,tmpBuff);
+    tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(index.length), tmpBuff);
     *(tmpBuff-1) = '\n';
     *(tmpBuff) = '\0';
     fwrite(buff1, sizeof(char), (tmpBuff - buff1), outFile);
@@ -504,8 +503,7 @@ void DBWriter::writeIndexEntryToFile(FILE *outFile, char *buff1, DBReader<std::s
     size_t currOffset = index.offset;
     tmpBuff = Itoa::u64toa_sse2(currOffset, tmpBuff);
     *(tmpBuff-1) = '\t';
-    uint32_t sLen = index.length;
-    tmpBuff = Itoa::u32toa_sse2(sLen,tmpBuff);
+    tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(index.length), tmpBuff);
     *(tmpBuff-1) = '\n';
     *(tmpBuff) = '\0';
     fwrite(buff1, sizeof(char), (tmpBuff - buff1), outFile);
