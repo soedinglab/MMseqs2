@@ -10,12 +10,14 @@ namespace linclust {
 #include "easycluster.sh.h"
 }
 
+extern void setLinclustWorkflowDefaults(Parameters *p);
+
 void setEasyLinclustDefaults(Parameters *p) {
     p->spacedKmer = false;
     p->removeTmpFiles = true;
     p->covThr = 0.8;
     p->evalThr = 0.001;
-    p->createdbMode = Parameters::SEQUENCE_SPLIT_MODE_SOFT;
+    p->createdbMode = Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING;
     p->writeLookup = false;
     //p->alignmentMode = Parameters::ALIGNMENT_MODE_SCORE_COV_SEQID;
     p->orfStartMode = 1;
@@ -24,7 +26,6 @@ void setEasyLinclustDefaults(Parameters *p) {
     p->evalProfile = 0.1;
 }
 void setEasyLinclustMustPassAlong(Parameters *p) {
-    p->PARAM_SPACED_KMER_MODE.wasSet = true;
     p->PARAM_REMOVE_TMP_FILES.wasSet = true;
     p->PARAM_CREATEDB_MODE.wasSet = true;
     p->PARAM_WRITE_LOOKUP.wasSet = true;
@@ -55,7 +56,12 @@ int easylinclust(int argc, const char **argv, const Command &command) {
     par.PARAM_V.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
     setEasyLinclustDefaults(&par);
-    par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
+    setLinclustWorkflowDefaults(&par);
+    par.parseParameters(argc, argv, command, false, Parameters::PARSE_VARIADIC, 0);
+    if (par.linclustVersion == Parameters::LINCLUST_VERSION1 && par.PARAM_CREATEDB_MODE.wasSet == false) {
+        par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_SOFT;
+    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
     setEasyLinclustMustPassAlong(&par);
 
     std::string tmpDir = par.filenames.back();

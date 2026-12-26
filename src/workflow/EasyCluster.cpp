@@ -50,7 +50,11 @@ int easycluster(int argc, const char **argv, const Command &command) {
     par.PARAM_V.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
     setEasyClusterDefaults(&par);
-    par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
+    par.parseParameters(argc, argv, command, false, Parameters::PARSE_VARIADIC, 0);
+    if (par.clusterVersion == Parameters::CLUSTER_VERSION2 && par.PARAM_CREATEDB_MODE.wasSet == false) {
+        par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING;
+    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
     setEasyClusterMustPassAlong(&par);
 
     std::string tmpDir = par.filenames.back();
