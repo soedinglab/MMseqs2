@@ -56,6 +56,9 @@ impl Cigar {
     /// Clear this CIGAR string.
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self, query_len: usize, reference_len: usize) {
+        if self.s.len() < query_len + reference_len + 5 {
+            self.s.resize(query_len + reference_len + 5, OpLen { op: Operation::Sentinel, len: 0 });
+        }
         self.s[..query_len + reference_len + 5].fill(OpLen { op: Operation::Sentinel, len: 0 });
         self.idx = 1;
     }

@@ -719,7 +719,10 @@ impl PosBias {
     }
 
     pub fn set_biases(&mut self, b: &[i16]) {
-        self.bias.fill(0i16);
+        // only the previous biases are not zero
+        if self.len > b.len() {
+            self.bias[b.len() + 1..self.len + 1].fill(0i16);
+        }
         self.bias[1..b.len() + 1].copy_from_slice(b);
         self.len = b.len();
     }

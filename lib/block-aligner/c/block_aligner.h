@@ -332,6 +332,11 @@ uintptr_t block_len_cigar(const struct Cigar *cigar);
 void block_free_cigar(struct Cigar *cigar);
 
 /**
+ * Upper bound on the trace and CIGAR bytes for these lengths.
+ */
+uintptr_t block_trace_bytes(uintptr_t query_len, uintptr_t reference_len, uintptr_t max_size);
+
+/**
  * Create a new empty padded amino acid string.
  */
 struct PaddedBytes *block_new_padded_aa(uintptr_t len, uintptr_t max_size);

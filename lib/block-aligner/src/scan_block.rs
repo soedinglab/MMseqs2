@@ -1823,8 +1823,6 @@ struct Allocated {
     pub temp_buf1: Aligned,
     pub temp_buf2: Aligned,
 
-    query_len: usize,
-    reference_len: usize,
     max_size: usize,
     trace_flag: bool
 }
@@ -1861,8 +1859,6 @@ impl Allocated {
                 R_row_ckpt,
                 temp_buf1,
                 temp_buf2,
-                query_len,
-                reference_len,
                 max_size,
                 trace_flag
             }
@@ -1874,12 +1870,10 @@ impl Allocated {
     #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
     #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
     unsafe fn clear(&mut self, query_len: usize, reference_len: usize, max_size: usize, trace_flag: bool) {
-        // do not overwrite query_len, reference_len, etc. because they are upper bounds
-        assert!(query_len + reference_len <= self.query_len + self.reference_len);
         assert!(max_size <= self.max_size);
         assert_eq!(trace_flag, self.trace_flag);
 
-        self.trace.clear(query_len, reference_len);
+        self.trace.clear(query_len, reference_len, max_size);
         self.D_col.clear(max_size);
         self.C_col.clear(max_size);
         self.D_row.clear(max_size);
@@ -1906,7 +1900,8 @@ pub struct Trace {
     ckpt_trace_idx: usize,
     ckpt_block_idx: usize,
     query_len: usize,
-    reference_len: usize
+    reference_len: usize,
+    max_size: usize
 }
 
 impl Trace {
@@ -1930,20 +1925,51 @@ impl Trace {
             ckpt_trace_idx: 0,
             ckpt_block_idx: 0,
             query_len,
-            reference_len
+            reference_len,
+            max_size
         }
     }
 
+    /// Upper bound on the trace values for these lengths.
     #[inline]
-    fn clear(&mut self, query_len: usize, reference_len: usize) {
-        // no need to clear trace, block_start, and block_size
-        self.right.fill(0);
+    fn max_trace_len(len: usize, max_size: usize) -> usize {
+        (max_size / L) * (len + max_size * 2)
+    }
+
+    /// Upper bound on the trace bytes for these lengths.
+    pub fn max_bytes(query_len: usize, reference_len: usize, max_size: usize) -> usize {
+        let len = query_len + reference_len;
+        2 * Self::max_trace_len(len, max_size) * std::mem::size_of::<TraceType>() + len * 2 * (4 + 2) + div_ceil(len, 64) * 8
+    }
+
+    #[inline]
+    fn clear(&mut self, query_len: usize, reference_len: usize, max_size: usize) {
+        // no need to clear trace, block_start, block_size, and right (set by add_block)
         self.trace_idx = 0;
         self.block_idx = 0;
         self.ckpt_trace_idx = 0;
         self.ckpt_block_idx = 0;
         self.query_len = query_len;
         self.reference_len = reference_len;
+        self.max_size = max_size;
+    }
+
+    // double, capped at max_trace_len
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, trace_len: usize) {
+        let len = self.query_len + self.reference_len;
+        if trace_len > self.trace.len() {
+            let n = cmp::max(trace_len, cmp::min(2 * self.trace.len(), Self::max_trace_len(len, self.max_size)));
+            self.trace.resize(n, 0 as TraceType);
+            self.trace2.resize(n, 0 as TraceType);
+        }
+        if self.block_idx * 2 + 2 > self.block_start.len() {
+            let n = cmp::max(self.block_idx * 2 + 2, cmp::min(2 * self.block_start.len(), len * 2));
+            self.block_start.resize(n, 0);
+            self.block_size.resize(n, 0);
+            self.right.resize(div_ceil(n / 2, 64), 0);
+        }
     }
 
     #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
@@ -1960,7 +1986,9 @@ impl Trace {
 
     #[inline]
     fn add_block(&mut self, i: usize, j: usize, width: usize, height: usize, right: bool) {
-        debug_assert!(self.block_idx * 2 < self.block_start.len());
+        if self.trace_idx + width * height / L > self.trace.len() || self.block_idx * 2 + 2 > self.block_start.len() {
+            self.grow(self.trace_idx + width * height / L);
+        }
         unsafe {
             *self.block_start.as_mut_ptr().add(self.block_idx * 2) = i as u32;
             *self.block_start.as_mut_ptr().add(self.block_idx * 2 + 1) = j as u32;
