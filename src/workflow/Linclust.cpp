@@ -19,6 +19,13 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->clustHash = false;
 }
 
+void setLinclust2SecondIterationParameters(Parameters &par) {
+    par.kmersPerSequenceScale = 0.1;
+    if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
+        par.seedMembersPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+    }
+}
+
 int linclust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
     setLinclustWorkflowDefaults(&par);
@@ -188,7 +195,7 @@ int linclust(int argc, const char **argv, const Command& command) {
 
         if (par.linclustIterations > 1) {
             par.spacedKmer = true;
-            par.kmersPerSequenceScale = 0.1;
+            setLinclust2SecondIterationParameters(par);
             cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
         }
 
