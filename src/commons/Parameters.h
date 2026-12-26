@@ -94,6 +94,7 @@ public:
     static const unsigned int DBTYPE_EXTENDED_GPU = 8;
     static const unsigned int DBTYPE_EXTENDED_SET = 16;
     static const unsigned int DBTYPE_EXTENDED_AUX_SEQ = 32;
+    static const unsigned int DBTYPE_EXTENDED_LINFINITY = 64;
 
     // don't forget to add new database types to DBReader::getDbTypeName and Parameters::PARAM_OUTPUT_DBTYPE
 
@@ -298,6 +299,8 @@ public:
     static const int SEQUENCE_SPLIT_MODE_HARD = 0;
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
+    static const int SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH = 3;
+    static const int SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING = 4;
 
     // aligner mode
     static const int ALIGNER_MODE_FARRAR = 0;

@@ -55,7 +55,10 @@ void DBReader<DBKeyType>::sortIndex(bool isSortedById) {
         mappingToOriginalIndex = new size_t[size];
     }
     
-    if ((isSortedById == false) && (accessType != HARDNOSORT) && (accessType != SORT_BY_OFFSET)) {
+    if ((isSortedById == false) && (accessType != HARDNOSORT) && (accessType != SORT_BY_OFFSET) && (accessType != SORT_BY_LINE)) {
+        // only SORT_BY_LINE needs the original order
+        SORT_PARALLEL(index, index + size, Index::compareById);
+    } else if ((isSortedById == false) && (accessType == SORT_BY_LINE)) {
         // create an array of the joint original indeces --> this will be sorted:
         // permutation of 0..size-1; DBLocalId keeps this 4 bytes/entry in the default build.
         DBLocalId *sortedIndices = new DBLocalId[size];
@@ -65,11 +68,9 @@ void DBReader<DBKeyType>::sortIndex(bool isSortedById) {
         // sort sortedIndices based on index.id:
         SORT_PARALLEL(sortedIndices, sortedIndices + size, sortIndecesById(index));
 
-        // re-order will destroy sortedIndices so copy it, if needed:
-        if (accessType == SORT_BY_LINE) {
-            for (size_t i = 0; i < size; ++i) {
-                mappingToOriginalIndex[i] = sortedIndices[i];
-            }
+        // re-order will destroy sortedIndices so copy it:
+        for (size_t i = 0; i < size; ++i) {
+            mappingToOriginalIndex[i] = sortedIndices[i];
         }
 
         // re-order in-place according to sortedIndices (ruined in the process)

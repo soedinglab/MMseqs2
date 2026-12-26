@@ -511,9 +511,26 @@ void DBWriter::writeIndexEntryToFile(FILE *outFile, char *buff1, DBReader<std::s
 
 template <>
 void DBWriter::writeIndex(FILE *outFile, size_t indexSize, DBReader<DBKeyType>::Index *index) {
-    char buff1[1024];
-    for (size_t id = 0; id < indexSize; id++) {
-        writeIndexEntryToFile(outFile, buff1, index[id]);
+    // threads format consecutive blocks of lines, the blocks are written in order
+    const size_t BLOCK_SIZE = 16384;
+    int threads = Util::ompAvailableThreads();
+    std::vector<std::string> blocks(threads);
+    for (size_t begin = 0; begin < indexSize; begin += threads * BLOCK_SIZE) {
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (int i = 0; i < threads; i++) {
+            char buff1[1024];
+            blocks[i].clear();
+            size_t end = std::min(indexSize, begin + (i + 1) * BLOCK_SIZE);
+            for (size_t id = begin + i * BLOCK_SIZE; id < end; id++) {
+                blocks[i].append(buff1, indexToBuffer(buff1, index[id].id, index[id].offset, index[id].length));
+            }
+        }
+        for (int i = 0; i < threads; i++) {
+            if (fwrite(blocks[i].data(), sizeof(char), blocks[i].size(), outFile) != blocks[i].size()) {
+                Debug(Debug::ERROR) << "Cannot write index file\n";
+                EXIT(EXIT_FAILURE);
+            }
+        }
     }
 }
 
@@ -523,6 +540,10 @@ void DBWriter::writeIndex(FILE *outFile, size_t indexSize, DBReader<std::string>
     for (size_t id = 0; id < indexSize; id++) {
         writeIndexEntryToFile(outFile, buff1, index[id]);
     }
+}
+
+void DBWriter::writeIndexEntries(DBReader<DBKeyType>::Index *index, size_t indexSize, unsigned int thrIdx) {
+    writeIndex(indexFiles[thrIdx], indexSize, index);
 }
 
 
@@ -621,20 +642,22 @@ void DBWriter::mergeResults(const char *outFileName, const char *outFileNameInde
 }
 
 void DBWriter::mergeIndex(const char** indexFilenames, unsigned int fileCount, const std::vector<size_t> &dataSizes) {
+    int threads = Util::ompAvailableThreads();
     FILE *index_file = fopen(indexFilenames[0], "a");
     if (index_file == NULL) {
         perror(indexFilenames[0]);
         EXIT(EXIT_FAILURE);
     }
     size_t globalOffset = dataSizes[0];
+    // one index file in memory at a time, the threads read, shift and format its entries
     for (unsigned int fileIdx = 1; fileIdx < fileCount; fileIdx++) {
-        DBReader<DBKeyType> reader(indexFilenames[fileIdx], indexFilenames[fileIdx], 1, DBReader<DBKeyType>::USE_INDEX);
+        DBReader<DBKeyType> reader(indexFilenames[fileIdx], indexFilenames[fileIdx], threads, DBReader<DBKeyType>::USE_INDEX);
         reader.open(DBReader<DBKeyType>::HARDNOSORT);
         if (reader.getSize() > 0) {
             DBReader<DBKeyType>::Index * index = reader.getIndex();
+#pragma omp parallel for schedule(static) num_threads(threads)
             for (size_t i = 0; i < reader.getSize(); i++) {
-                size_t currOffset = index[i].offset;
-                index[i].offset = globalOffset + currOffset;
+                index[i].offset += globalOffset;
             }
             writeIndex(index_file, reader.getSize(), index);
         }
@@ -650,9 +673,10 @@ void DBWriter::mergeIndex(const char** indexFilenames, unsigned int fileCount, c
 }
 
 void DBWriter::sortIndex(const char *inFileNameIndex, const char *outFileNameIndex, const bool lexicographicOrder){
+    int threads = Util::ompAvailableThreads();
     if (lexicographicOrder == false) {
         // sort the index
-        DBReader<DBKeyType> indexReader(inFileNameIndex, inFileNameIndex, 1, DBReader<DBKeyType>::USE_INDEX);
+        DBReader<DBKeyType> indexReader(inFileNameIndex, inFileNameIndex, threads, DBReader<DBKeyType>::USE_INDEX);
         indexReader.open(DBReader<DBKeyType>::NOSORT);
         DBReader<DBKeyType>::Index *index = indexReader.getIndex();
         FILE *index_file  = FileUtil::openAndDelete(outFileNameIndex, "w");
@@ -664,7 +688,7 @@ void DBWriter::sortIndex(const char *inFileNameIndex, const char *outFileNameInd
         indexReader.close();
 
     } else {
-        DBReader<std::string> indexReader(inFileNameIndex, inFileNameIndex, 1, DBReader<std::string>::USE_INDEX);
+        DBReader<std::string> indexReader(inFileNameIndex, inFileNameIndex, threads, DBReader<std::string>::USE_INDEX);
         indexReader.open(DBReader<std::string>::SORT_BY_ID);
         DBReader<std::string>::Index *index = indexReader.getIndex();
         FILE *index_file  = FileUtil::openAndDelete(outFileNameIndex, "w");
