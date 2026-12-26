@@ -216,22 +216,22 @@ public:
                 break;
             case KARYORELICT:
 //                "{ name \"Karyorelict Nuclear\" , id 27 ,\n",
-                ncbieaa ="FFLLSSSSYYQQCCWWLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+                ncbieaa ="FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
                 sncbieaa="--------------*--------------------M----------------------------";
                 break;
             case CONDYLOSTOMA:
 //                "{ name \"Condylostoma Nuclear\" , id 28 ,\n",
-                ncbieaa ="FFLLSSSSYYQQCCWWLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+                ncbieaa ="FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
                 sncbieaa="----------**--*--------------------M----------------------------";
                 break;
             case MESODINIUM:
 //                "{ name \"Mesodinium Nuclear\" , id 29 ,\n",
-                ncbieaa ="FFLLSSSSYYYYCC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+                ncbieaa ="FFLLSSSSYYYYCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
                 sncbieaa="--------------*--------------------M----------------------------";
                 break;
             case PERTRICH:
 //                "{ name \"Peritrich Nuclear\" , id 30 ,\n",
-                ncbieaa ="FFLLSSSSYYEECC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+                ncbieaa ="FFLLSSSSYYEECC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
                 sncbieaa="--------------*--------------------M----------------------------";
                 break;
             case BLASTOCRITHIDIA:
