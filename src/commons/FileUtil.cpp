@@ -2,16 +2,22 @@
 #include "Util.h"
 #include "Debug.h"
 #include "simd.h"
+#include "BatchReader.h"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstring>
 #include <climits>
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <set>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -99,6 +105,288 @@ void FileUtil::deleteTempFiles(const std::list<std::string> &tmpFiles) {
     }
 }
 
+void FileUtil::sleepInWait(unsigned int waits) {
+    usleep(10000u << std::min(waits, 7u));
+}
+
+bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds) {
+    time_t now = time(NULL);
+    if (attempts++ == 0) {
+        failedSince = now;
+    }
+    return attempts >= 100 && now - failedSince >= maxSeconds;
+}
+
+static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts) {
+    if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+        return false;
+    }
+    if (attempts > 1) {
+        if (attempts == 2) {
+            Debug(Debug::WARNING) << "Cannot access " << file << ": " << error << ", retrying\n";
+        }
+        FileUtil::sleepInWait(attempts - 1);
+    }
+    return true;
+}
+
+bool FileUtil::waitBeforeReadRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    bool isCachedMissing = error == ENOENT && FileUtil::needsDirectoryRefresh(file);
+    return (FileUtil::isTransientError(error) || isCachedMissing) && waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
+}
+
+bool FileUtil::waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    return (error == EAGAIN || FileUtil::isTransientError(error)) && waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
+}
+
+static bool isListed(const std::string &file) {
+    if (FileUtil::needsDirectoryRefresh(file) == false) {
+        return false;
+    }
+    static time_t lastListing = 0;
+    time_t now = time(NULL);
+    time_t last = __atomic_load_n(&lastListing, __ATOMIC_RELAXED);
+    if (now == last || __sync_bool_compare_and_swap(&lastListing, last, now) == false) {
+        return false;
+    }
+    std::string name = FileUtil::baseName(file);
+    DIR *directory = opendir(FileUtil::dirName(file).c_str());
+    if (directory == NULL) {
+        return false;
+    }
+    bool isFound = false;
+    for (struct dirent *entry; isFound == false && (entry = readdir(directory)) != NULL;) {
+        isFound = name == entry->d_name;
+    }
+    closedir(directory);
+    return isFound;
+}
+
+int FileUtil::openFd(const std::string &file, int flags) {
+    int fd;
+    do {
+        fd = open(file.c_str(), flags, 0666);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+int FileUtil::openListedFd(const std::string &file, int flags) {
+    int fd = openFd(file, flags);
+    int openError = errno;
+    if (fd < 0 && openError == ENOENT && isListed(file)) {
+        return openFd(file, flags);
+    }
+    errno = openError;
+    return fd;
+}
+
+int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = openListedFd(file, flags | O_CLOEXEC);
+        struct stat sb;
+        if (fd >= 0 && (size == NULL || fstat(fd, &sb) == 0)) {
+            if (size != NULL) {
+                *size = sb.st_size;
+            }
+            return fd;
+        }
+        int openError = errno;
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (waitBeforeReadRetry(file, openError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(openError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+
+FILE *FileUtil::openSharedFile(const std::string &file, const char *mode) {
+    FILE *handle = fdopen(openSharedFd(file, (strchr(mode, '+') != NULL) ? O_RDWR : O_RDONLY), mode);
+    if (handle == NULL) {
+        Debug(Debug::ERROR) << "Cannot open " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return handle;
+}
+
+bool FileUtil::statSharedFile(const std::string &file, struct stat *sb) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    struct stat st;
+    for (;;) {
+        if (stat(file.c_str(), (sb != NULL) ? sb : &st) == 0) {
+            return true;
+        }
+        int statError = errno;
+        if (statError == ENOENT || statError == ENOTDIR) {
+            return false;
+        }
+        if (waitBeforeReadRetry(file, statError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot stat " << file << ": " << strerror(statError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+std::string FileUtil::readFile(const std::string &file) {
+    size_t size;
+    int fd = openSharedFd(file, O_RDONLY, &size);
+    std::string content(size, '\0');
+    FileUtil::preadAll(fd, file.c_str(), &content[0], content.size(), 0);
+    if (close(fd) != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return content;
+}
+
+size_t FileUtil::tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError) {
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pread(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            readError = (count < 0) ? errno : 0;
+            return done;
+        }
+        done += count;
+    }
+    readError = 0;
+    return size;
+}
+
+bool FileUtil::waitBeforePreadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts) {
+    if ((readError <= 0 || readError == EAGAIN || isTransientError(readError)) == false
+        || waitBeforeRetry(fileName, reason, failedSince, attempts) == false) {
+        return false;
+    }
+
+    if (attempts > 1 && isTransientError(readError)) {
+        int fileFlags = fcntl(fd, F_GETFL);
+        int fdFlags = fcntl(fd, F_GETFD);
+        int reopenedFd = (fileFlags < 0 || fdFlags < 0) ? -1 : open(fileName, fileFlags);
+        if (reopenedFd >= 0) {
+            dup2(reopenedFd, fd);
+            fcntl(fd, F_SETFD, fdFlags);
+            close(reopenedFd);
+        }
+    }
+    return true;
+}
+
+void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    int readError;
+    for (size_t done = tryPreadAll(fd, data, size, offset, readError); done < size;) {
+        const char *reason = (readError == 0) ? "end of file" : strerror(readError);
+        if (waitBeforePreadRetry(fd, fileName, readError, reason, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot read " << fileName << " at offset " << offset + done
+                                << " (" << size - done << " bytes remaining): " << reason << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        size_t count = tryPreadAll(fd, data + done, size - done, offset + done, readError);
+        attempts = (count > 0) ? 0 : attempts;
+        done += count;
+    }
+}
+
+size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError) {
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pwrite(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            writeError = (count < 0) ? errno : EIO;
+            return done;
+        }
+        done += count;
+    }
+    writeError = 0;
+    return size;
+}
+
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        if (fd < 0) {
+            fd = openSharedFd(file, flags);
+        }
+        int error;
+        tryPwriteAll(fd, data, size, offset, error);
+        if (error == 0) {
+            error = (fsync(fd) != 0) ? errno : 0;
+        }
+        if (error == 0) {
+            return;
+        }
+        close(fd);
+        fd = -1;
+        if (waitBeforeWriteRetry(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    int writeError;
+    for (size_t done = tryPwriteAll(fd, data, size, offset, writeError); done < size;) {
+        if (writeError != EAGAIN || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << strerror(writeError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        size_t count = tryPwriteAll(fd, data + done, size - done, offset + done, writeError);
+        attempts = (count > 0) ? 0 : attempts;
+        done += count;
+    }
+}
+
+void FileUtil::punchHole(int fd, const std::string &fileName, size_t offset, size_t size) {
+#ifdef FALLOC_FL_PUNCH_HOLE
+    static int warned = 0;
+    static std::mutex refusedMutex;
+    static std::set<std::string> refusedDirectories;
+    std::string directory = dirName(fileName);
+    {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        if (refusedDirectories.find(directory) != refusedDirectories.end()) {
+            return;
+        }
+    }
+    if (size == 0 || fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size) == 0) {
+        return;
+    }
+    int error = errno;
+    if (error == EOPNOTSUPP) {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        refusedDirectories.insert(directory);
+    }
+    if (__sync_bool_compare_and_swap(&warned, 0, 1)) {
+        Debug(Debug::WARNING) << "Cannot free read parts of temporary files: " << strerror(error) << "\n";
+    }
+#else
+    (void) fd; (void) fileName; (void) offset; (void) size;
+#endif
+}
+
+void FileUtil::punchWholeBlocks(int fd, const std::string &fileName, size_t offset, size_t size) {
+    size_t start = (offset + PUNCH_HOLE_ALIGNMENT - 1) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
+    size_t end = (offset + size) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
+    if (end > start) {
+        punchHole(fd, fileName, start, end - start);
+    }
+}
+
 void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *data, size_t len) {
     int fd = open(pathToFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IXUSR);
     if (fd == -1) {
@@ -115,6 +403,106 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
     if (close(fd) != 0) {
         Debug(Debug::ERROR) << "Error closing file " << pathToFile << "!\n";
         EXIT(EXIT_FAILURE);
+    }
+}
+
+void FileUtil::publishFile(const std::string &file, const std::string &content) {
+    std::string tmpFile = file + ".tmp";
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = openSharedFd(tmpFile, O_WRONLY | O_CREAT | O_TRUNC);
+        int error;
+        if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (close(fd) != 0 && error == 0) {
+            error = errno;
+        }
+        if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return;
+        }
+        if (waitBeforeWriteRetry(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+static StorageType getDirectoryStorageType(const std::string &file) {
+    static std::mutex directoriesMutex;
+    static std::map<std::string, StorageType> directories;
+    std::string directory = FileUtil::dirName(file);
+    std::lock_guard<std::mutex> lock(directoriesMutex);
+    std::map<std::string, StorageType>::const_iterator it = directories.find(directory);
+    if (it != directories.end()) {
+        return it->second;
+    }
+    StorageType storage = STORAGE_UNKNOWN;
+#ifdef __linux__
+    int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return STORAGE_UNKNOWN;
+    }
+    storage = getStorageType(fd);
+    close(fd);
+#endif
+    directories[directory] = storage;
+    return storage;
+}
+
+bool FileUtil::needsDirectoryRefresh(const std::string &file) {
+    StorageType storage = getDirectoryStorageType(file);
+    return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
+}
+
+static bool needsSyncBeforeClose(const std::string &file) {
+    StorageType storage = getDirectoryStorageType(file);
+    return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
+}
+
+int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
+    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    if (fclose(file) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
+void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
+    int error = tryCloseSharedFile(file, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
+    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
+void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
+    int error = tryCloseSharedFd(fd, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void FileUtil::refreshDirectory(const std::string &file) {
+    if (needsDirectoryRefresh(file) == false) {
+        return;
+    }
+    DIR *directory = opendir(dirName(file).c_str());
+    if (directory != NULL) {
+        closedir(directory);
     }
 }
 
@@ -141,6 +529,29 @@ size_t FileUtil::getFreeSpace(const char *path) {
 
     // the available size is f_bsize * f_bavail
     return stat.f_bfree * stat.f_frsize;
+}
+
+int FileUtil::tryReserve(int fd, size_t offset, size_t size) {
+#ifdef __linux__
+    int failed;
+    do {
+        failed = fallocate(fd, 0, offset, size);
+    } while (failed != 0 && errno == EINTR);
+    return (failed == 0) ? 0 : errno;
+#else
+    (void) fd;
+    (void) offset;
+    (void) size;
+    return ENOSYS;
+#endif
+}
+
+size_t FileUtil::getAvailableSpace(const char *path) {
+    struct statvfs stat;
+    if (statvfs(path, &stat) != 0) {
+        return SIZE_MAX;
+    }
+    return stat.f_bavail * stat.f_frsize;
 }
 
 
@@ -343,13 +754,13 @@ std::vector<std::string> FileUtil::findDatafiles(const char * datafiles){
     std::string checkName = baseName + ".0";
     std::vector<std::string> filenames;
     size_t cnt = 0;
-    while(FileUtil::fileExists(checkName.c_str()) == true){
+    while(statSharedFile(checkName) == true){
         filenames.push_back(checkName);
         cnt++;
         checkName = baseName + "." + SSTR(cnt);
     }
     if(cnt == 0){
-        if(FileUtil::fileExists(baseName.c_str())){
+        if(statSharedFile(baseName)){
             filenames.push_back(baseName);
         }
     }
@@ -357,9 +768,14 @@ std::vector<std::string> FileUtil::findDatafiles(const char * datafiles){
 }
 
 void FileUtil::remove(const char * file ) {
-    if (std::remove(file) != 0){
-        Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    while (std::remove(file) != 0 && errno != ENOENT) {
+        int removeError = errno;
+        if (waitBeforeReadRetry(file, removeError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
 }
 
@@ -401,27 +817,20 @@ void FileUtil::move(const char * src, const char * dst) {
 
 int FileUtil::parseDbType(const char *name) {
     std::string dbTypeFile = std::string(name) + ".dbtype";
-    if (FileUtil::fileExists(dbTypeFile.c_str()) == false) {
+    struct stat sb;
+    if (statSharedFile(dbTypeFile, &sb) == false) {
         return Parameters::DBTYPE_GENERIC_DB;
     }
 
-    size_t fileSize = FileUtil::getFileSize(dbTypeFile);
+    size_t fileSize = sb.st_size;
     if (fileSize != sizeof(int)) {
         Debug(Debug::ERROR) << "File size of " << dbTypeFile << " seems to be wrong!\n";
         Debug(Debug::ERROR) << "It should have 4 bytes but it has " <<  fileSize << " bytes.";
         EXIT(EXIT_FAILURE);
     }
-    FILE *file = fopen(dbTypeFile.c_str(), "r");
-    if (file == NULL) {
-        Debug(Debug::ERROR) << "Could not open data file " << dbTypeFile << "!\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FILE *file = openSharedFile(dbTypeFile, "r");
     int dbtype;
-    size_t result = fread(&dbtype, 1, fileSize, file);
-    if (result != fileSize) {
-        Debug(Debug::ERROR) << "Could not read " << dbTypeFile << "!\n";
-        EXIT(EXIT_FAILURE);
-    }
+    preadAll(fileno(file), dbTypeFile.c_str(), (char *) &dbtype, fileSize, 0);
     if (fclose(file) != 0) {
         Debug(Debug::ERROR) << "Cannot close file " << dbTypeFile << "\n";
         EXIT(EXIT_FAILURE);
@@ -454,19 +863,21 @@ std::string FileUtil::createTemporaryDirectory(const std::string& basePath, cons
     return tmpDir;
 }
 
-void FileUtil::fixRlimitNoFile() {
+void FileUtil::fixRlimitNoFile(bool toHardLimit) {
     static bool increasedRlimitNoFile(false);
-    if (increasedRlimitNoFile == false) {
+    if (increasedRlimitNoFile == false || toHardLimit) {
         increasedRlimitNoFile = true;
         struct rlimit limit;
         if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << error << "). Use ulimit manually\n";
             return;
         }
-        limit.rlim_cur = std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
+        limit.rlim_cur = toHardLimit ? limit.rlim_max : std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
         limit.rlim_max = std::min(RLIM_INFINITY, limit.rlim_max);
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << error << "). Use ulimit manually\n";
         }
     }
 }

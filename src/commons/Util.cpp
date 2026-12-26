@@ -88,6 +88,16 @@ int Util::readMappingDBKey(std::string mappingFilename, std::vector<std::pair<DB
     return isSorted;
 }
 
+size_t Util::countSetBits(const uint64_t *bits, size_t from, size_t to) {
+    size_t count = 0;
+    for (size_t bit = from; bit < to; bit = bit / 64 * 64 + 64) {
+        size_t wordBits = std::min(64 - bit % 64, to - bit);
+        uint64_t word = bits[bit / 64] >> (bit % 64);
+        count += __builtin_popcountll((wordBits == 64) ? word : word & ((1ULL << wordBits) - 1));
+    }
+    return count;
+}
+
 size_t Util::countLines(const char *data, size_t length) {
     size_t newlines = 0;
     for (size_t i = 0; i < length; i++ ) {
@@ -409,6 +419,29 @@ void Util::adviseHugePages(void* addr, size_t len) {
 #endif
 }
 
+void Util::releasePages(void *memory, size_t size) {
+#ifdef MADV_DONTNEED
+    if (memory == NULL) {
+        return;
+    }
+    size_t pageSize = getPageSize();
+    size_t begin = ((size_t) memory + pageSize - 1) / pageSize;
+    size_t end = ((size_t) memory + size) / pageSize;
+    size_t pages = (end > begin) ? end - begin : 0;
+    int threads = ompAvailableThreads();
+#pragma omp parallel for schedule(static) num_threads(threads)
+    for (int i = 0; i < threads; i++) {
+        size_t from = begin + pages * i / threads;
+        size_t to = begin + pages * (i + 1) / threads;
+        if (from < to) {
+            madvise((void *) (from * pageSize), (to - from) * pageSize, MADV_DONTNEED);
+        }
+    }
+#else
+    (void) memory; (void) size;
+#endif
+}
+
 char Util::touchMemory(const char *memory, size_t size) {
     Util::madviseLogged((void*)memory, size, POSIX_MADV_WILLNEED, "touchMemory");
     if(size > Util::getTotalSystemMemory()){
@@ -442,11 +475,7 @@ char Util::touchMemory(const char *memory, size_t size) {
 size_t Util::ompCountLines(const char* data, size_t dataSize, unsigned int MAYBE_UNUSED(threads)) {
     size_t cnt = 0;
 #ifdef OPENMP
-    int threadCnt = 1;
-    const int totalThreadCnt = threads;
-    if (totalThreadCnt >= 4) {
-        threadCnt = 4;
-    }
+    int threadCnt = std::max(static_cast<int>(threads), 1);
 #endif
 
     size_t pageSize = getPageSize();
@@ -513,6 +542,15 @@ int Util::omp_thread_count() {
     n += 1;
     return n;
 }
+
+int Util::ompAvailableThreads() {
+    int threads = 1;
+#ifdef OPENMP
+    threads = (omp_in_parallel() == 0) ? omp_get_max_threads() : 1;
+#endif
+    return threads;
+}
+
 std::map<DBKeyType, std::string> Util::readLookup(const std::string& file, const unsigned char removeSplit) {
     std::map<DBKeyType, std::string> mapping;
     if (file.length() > 0) {
@@ -574,6 +612,24 @@ bool Util::canBeCovered(const float covThr, const int covMode, float queryLength
         default:
             return true;
     }
+}
+
+float Util::computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength) {
+    switch (covMode) {
+        case Parameters::COV_MODE_BIDIRECTIONAL:
+            return covThr * std::max(queryLength, targetLength);
+        case Parameters::COV_MODE_QUERY:
+            return covThr * queryLength;
+        case Parameters::COV_MODE_TARGET:
+            return covThr * targetLength;
+        default:
+            return 0.0f;
+    }
+}
+
+bool Util::canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal) {
+    int overlap = std::min(queryLength, targetLength + diagonal) - std::max(0, diagonal);
+    return static_cast<float>(overlap) >= computeMinOverlap(covThr, covMode, static_cast<float>(queryLength), static_cast<float>(targetLength));
 }
 
 bool Util::hasCoverage(float covThr, int covMode, float queryCov, float targetCov){

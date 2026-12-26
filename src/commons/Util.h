@@ -2,6 +2,7 @@
 #define UTIL_H
 
 #include <string>
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
@@ -99,6 +100,8 @@ public:
 
     static char touchMemory(const char* memory, size_t size);
 
+    static void releasePages(void *memory, size_t size);
+
     // Wrap posix_madvise with errno-aware logging. Returns posix_madvise's
     // return value (errno-valued, 0 on success). Severity is WARNING for
     // benign cases (advisory SEQUENTIAL hint failures, or EINVAL on
@@ -126,6 +129,49 @@ public:
     static void adviseHugePages(void* addr, size_t len);
 
     static size_t countLines(const char *data, size_t length);
+
+    static size_t countSetBits(const uint64_t *bits, size_t from, size_t to);
+
+    static inline size_t putVarint(char *buffer, uint64_t value) {
+        size_t bytes = 0;
+        for (; value >= 0x80; value >>= 7) {
+            buffer[bytes++] = static_cast<char>(value | 0x80);
+        }
+        buffer[bytes++] = static_cast<char>(value);
+        return bytes;
+    }
+
+    static inline uint64_t getVarint(const char *&data) {
+        uint64_t value = 0;
+        for (unsigned int shift = 0;; shift += 7) {
+            unsigned char byte = static_cast<unsigned char>(*data++);
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if (byte < 0x80) {
+                return value;
+            }
+        }
+    }
+
+    // NULL if the varint goes past end
+    static inline const char *getVarint(const char *data, const char *end, uint64_t &value) {
+        value = 0;
+        for (unsigned int shift = 0; data < end; shift += 7) {
+            unsigned char byte = static_cast<unsigned char>(*data++);
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if (byte < 0x80) {
+                return data;
+            }
+        }
+        return NULL;
+    }
+
+    static inline size_t getVarintSize(uint64_t value) {
+        size_t bytes = 1;
+        for (; value >= 0x80; value >>= 7) {
+            bytes++;
+        }
+        return bytes;
+    }
 
     static size_t ompCountLines(const char *data, size_t length, unsigned int threads);
 
@@ -372,17 +418,29 @@ public:
 
 
     template <typename T>
-    static size_t hash(T * x, size_t length){
-        const size_t INITIAL_VALUE = 0;
+    static size_t hash(const T *x, size_t length) {
         const size_t A = 31;
-        size_t h = INITIAL_VALUE;
-        for (size_t i = 0; i < length; ++i){
-            h = ((h*A) + x[i]);
+        const size_t A2 = A * A;
+        const size_t A3 = A2 * A;
+        const size_t A4 = A3 * A;
+
+        size_t unrolledLength = length - length % 4;
+        size_t h = 0;
+        for (size_t i = 0; i < unrolledLength; i += 4) {
+            h = h * A4 + x[i] * A3 + x[i + 1] * A2
+                    + x[i + 2] * A + x[i + 3];
+        }
+
+        for (size_t i = unrolledLength; i < length; ++i) {
+            h = h * A + x[i];
         }
         return h;
     }
 
     static int omp_thread_count();
+
+    // all threads outside a parallel region, one inside
+    static int ompAvailableThreads();
 
     static std::string removeWhiteSpace(std::string in);
 
@@ -392,6 +450,10 @@ public:
     static bool canBeCovered(const float covThr, const int covMode, float queryLength, float targetLength);
 
     static bool hasCoverage(float covThr, int covMode, float queryCov, float targetCov);
+
+    static float computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength);
+
+    static bool canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal);
 
     static int swapCoverageMode(int covMode);
 
@@ -407,5 +469,19 @@ public:
 
     static void reserveMemory(size_t bytes, size_t memoryLimit);
     static void releaseMemory(size_t bytes);
+
+
+    template <typename T, typename Compare>
+    static size_t pickSeedMembers(std::vector<T> &members, size_t seedMembersPerRep, Compare compare) {
+        size_t memberCount = std::min(members.size(), seedMembersPerRep);
+        typename std::vector<T>::iterator unranked = members.begin();
+        for (size_t m = 0; m < memberCount; m++) {
+            typename std::vector<T>::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);
+            std::nth_element(unranked, rank, members.end(), compare);
+            unranked = rank + 1;
+            std::iter_swap(members.begin() + m, rank);
+        }
+        return memberCount;
+    }
 };
 #endif

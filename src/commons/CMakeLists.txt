@@ -2,6 +2,7 @@ set(commons_header_files
         commons/A3MReader.h
         commons/AminoAcidLookupTables.h
         commons/BacktraceTranslator.h
+        commons/BatchReader.h
         commons/ByteParser.h
         commons/CSProfile.h
         commons/CSProfile.cpp
@@ -36,6 +37,7 @@ set(commons_header_files
         commons/LibraryReader.h
         commons/Parameters.h
         commons/PatternCompiler.h
+        commons/S3Client.h
         commons/ScoreMatrix.h
         commons/Sequence.h
         commons/SequenceWeights.h
@@ -53,6 +55,7 @@ set(commons_source_files
         commons/A3MReader.cpp
         commons/Application.cpp
         commons/BaseMatrix.cpp
+        commons/BatchReader.cpp
         commons/Command.cpp
         commons/CommandCaller.cpp
         commons/DBConcat.cpp
@@ -76,6 +79,7 @@ set(commons_source_files
         commons/Parameters.cpp
         commons/ProfileStates.cpp
         commons/LibraryReader.cpp
+        commons/S3Client.cpp
         commons/ScoreMatrix.cpp
         commons/Sequence.cpp
         commons/SequenceWeights.cpp

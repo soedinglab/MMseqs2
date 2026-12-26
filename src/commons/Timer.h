@@ -14,6 +14,8 @@ public:
 
     std::string lap();
 
+    static std::string format(double seconds);
+
     double getTimediff(){
         struct timeval end;
         gettimeofday(&end, NULL);
