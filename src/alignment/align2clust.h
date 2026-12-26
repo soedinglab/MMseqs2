@@ -400,6 +400,7 @@ bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool 
                         Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal = false,
                         const BlockAligner::UngappedAln_res *ungappedResult = NULL);
 bool checkSwipeExtensions(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
+int align2clustLinfinity(Parameters &par);
 
 inline bool isNeverAssigned(DBKeyType) {
     return false;

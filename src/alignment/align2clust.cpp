@@ -2747,6 +2747,34 @@ int align2clust(int argc, const char **argv, const Command &command) {
         Debug(Debug::ERROR) << "Align2clust needs a --gap-open of at least 1 for nucleotides with --align2clust-aligner-mode " << Parameters::ALIGNER_MODE_FARRAR << "\n";
         EXIT(EXIT_FAILURE);
     }
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(seqDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        int prefDbtype = FileUtil::parseDbType(par.db2.c_str());
+        if (Parameters::isEqualDbtype(prefDbtype, Parameters::DBTYPE_PREFILTER_RES) == false
+            || (DBReader<DBKeyType>::getExtendedDbtype(prefDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY) == 0) {
+            Debug(Debug::ERROR) << par.db2 << " is not a linfinity prefilter result (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "). Please run kmermatcher on the linfinity database first\n";
+            EXIT(EXIT_FAILURE);
+        }
+        if (par.compressed) {
+            if (MMseqsNode::isMaster()) {
+                Debug(Debug::WARNING) << "--compressed cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+                Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+            }
+            par.compressed = 0;
+        }
+        if (par.includeAlignFiles) {
+            if (MMseqsNode::isMaster()) {
+                Debug(Debug::WARNING) << "--include-align-files cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+                Debug(Debug::WARNING) << "We recompute with --include-align-files 0\n";
+            }
+            par.includeAlignFiles = false;
+        }
+        // amino acid linfinity k-mer matches have no diagonal
+        if (Parameters::isEqualDbtype(seqDbtype, Parameters::DBTYPE_NUCLEOTIDES) == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
+        return align2clustLinfinity(par);
+    }
 
     Timer timer;
     timer.reset();

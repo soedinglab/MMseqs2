@@ -22,6 +22,7 @@ set(alignment_header_files
 set(alignment_source_files
         alignment/Alignment.cpp
         alignment/align2clust.cpp
+        alignment/align2clustlinfinity.cpp
         alignment/CompressedA3M.cpp
         alignment/Main.cpp
         alignment/Matcher.cpp
