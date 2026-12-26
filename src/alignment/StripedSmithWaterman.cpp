@@ -138,6 +138,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi8_set(gap_extend);
 
+	/* F from H before F decays by the smaller gap penalty */
+	simd_int vGapF = simdi8_set(std::min(gap_open, gap_extend));
+
 	/* 16 byte bias vector */
 	simd_int vBias = simdi8_set(bias);
 
@@ -181,6 +184,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			/* Get max from vH, vE and vF. */
 			e = simdi_load(pvE + j);
 			vH = simdui8_max(vH, e);
+			const simd_int vHBeforeF = vH;
 			vH = simdui8_max(vH, vF);
 			vMaxColumn = simdui8_max(vMaxColumn, vH);
 
@@ -194,8 +198,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			simdi_store(pvE + j, e);
 
 			/* Update vF value. */
-			vF = simdui8_subs(vF, vGapE);
-			vF = simdui8_max(vF, vH);
+			vF = simdui8_max(simdui8_subs(vF, vGapF), simdui8_subs(vHBeforeF, vGapO));
 			/* Load the next vH. */
 			vH = simdi_load(pvHLoad + j);
 		}
@@ -215,7 +218,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			vMaxColumn = simdui8_max(vMaxColumn, vH);
 			simdi_store (pvHStore + j, vH);
 
-			vF = simdui8_subs (vF, vGapE);
+			vF = simdui8_subs (vF, vGapF);
 			j++;
 			if (j >= segLen)
 			{
@@ -337,6 +340,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi16_set(gap_extend);
 
+	/* F from H before F decays by the smaller gap penalty */
+	simd_int vGapF = simdi16_set(std::min(gap_open, gap_extend));
+
 	simd_int vMaxScore = vZero; /* Trace the highest score of the whole SW matrix. */
 	simd_int vMaxMark = vZero; /* Trace the highest score till the previous column. */
 	int32_t edge, begin = 0, end = db_length, step = 1;
@@ -374,6 +380,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 			/* Get max from vH, vE and vF. */
 			e = simdi_load(pvE + j);
 			vH = simdi16_max(vH, e);
+			const simd_int vHBeforeF = vH;
 			vH = simdi16_max(vH, vF);
 			vMaxColumn = simdi16_max(vMaxColumn, vH);
 
@@ -387,8 +394,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 			simdi_store(pvE + j, e);
 
 			/* Update vF value. */
-			vF = simdui16_subs(vF, vGapE);
-			vF = simdi16_max(vF, vH);
+			vF = simdi16_max(simdui16_subs(vF, vGapF), simdui16_subs(vHBeforeF, vGapO));
 
 			/* Load the next vH. */
 			vH = simdi_load(pvHLoad + j);
@@ -403,7 +409,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 				vMaxColumn = simdi16_max(vMaxColumn, vH); //newly added line
 				simdi_store(pvHStore + j, vH);
 				vH = simdui16_subs(vH, vGapO);
-				vF = simdui16_subs(vF, vGapE);
+				vF = simdui16_subs(vF, vGapF);
 				if (UNLIKELY(!simdi16_gt_any(vF, vH))) goto end;
 			}
 		}
@@ -1063,14 +1069,14 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 	size_t cigar_len, queryPos, targetPos;
 	uint32_t aaIds;
+	Cigar* cigar = NULL;
 
-	Cigar* cigar = block_new_cigar(res.query_idx, res.reference_idx);
-	// char ops_char[] = {' ', 'M', '=', 'X', 'I', 'D'};
 	if (res.score != target_score && !(target_score == INT16_MAX && res.score >= target_score)) {
 		r.score1 = UINT32_MAX;
 		goto cleanup;
 	}
 
+	cigar = block_new_cigar(res.query_idx, res.reference_idx);
 	block_cigar_aa_trace_xdrop(block->block_trace, res.query_idx, res.reference_idx, cigar);
 	cigar_len = block_len_cigar(cigar);
 	// the CIGAR is empty if the trace is invalid
@@ -1132,7 +1138,9 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 cleanup:
 	block_free_padded_aa(target);
-	block_free_cigar(cigar);
+	if (cigar != NULL) {
+		block_free_cigar(cigar);
+	}
 	if (type == PROFILE_SEQ) {
 		block_free_aaprofile(queryProfile);
 	} else if (type == SEQ_SEQ) {
@@ -1158,7 +1166,7 @@ s_align SmithWaterman::alignStartPosBacktrace (
     int32_t query_length = profile->query_length;
     int32_t queryOffset = query_length - r.qEndPos1 - 1;
 
-	std::pair<alignment_end, alignment_end> bests_reverse;
+	std::pair<alignment_end, alignment_end> bests_reverse = {};
 
     // Find the beginning position of the best alignment.
     if (r.word == 0) {
@@ -1228,6 +1236,7 @@ s_align SmithWaterman::alignStartPosBacktrace (
 
     // only start and end point are needed
     if (alignmentMode == 1 || hasLowerCoverage) {
+        r.identicalAACnt = 0;
         return r;
     }
 
