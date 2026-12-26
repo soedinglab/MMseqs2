@@ -8,6 +8,8 @@
 
 #include "CovSeqidQscPercMinDiag.lib.h"
 #include "CovSeqidQscPercMinDiagTargetCov.lib.h"
+#include "NuclCovSeqidQscPercMinDiag.lib.h"
+#include "NuclCovSeqidQscPercMinDiagTargetCov.lib.h"
 
 
 Matcher::Matcher(int querySeqType, int maxSeqLen, BaseMatrix *m, EvalueComputation * evaluer,
@@ -411,5 +413,19 @@ std::string getCovSeqidQscPercMinDiagTargetCov() {
     return std::string(
         reinterpret_cast<const char*>(CovSeqidQscPercMinDiagTargetCov_lib),
         CovSeqidQscPercMinDiagTargetCov_lib_len
+    );
+}
+
+std::string getNuclCovSeqidQscPercMinDiag() {
+    return std::string(
+        reinterpret_cast<const char*>(NuclCovSeqidQscPercMinDiag_lib),
+        NuclCovSeqidQscPercMinDiag_lib_len
+    );
+}
+
+std::string getNuclCovSeqidQscPercMinDiagTargetCov() {
+    return std::string(
+        reinterpret_cast<const char*>(NuclCovSeqidQscPercMinDiagTargetCov_lib),
+        NuclCovSeqidQscPercMinDiagTargetCov_lib_len
     );
 }
