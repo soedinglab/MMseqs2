@@ -109,7 +109,8 @@ int createtsv(int argc, const char **argv, const Command &command) {
 
             std::string queryHeader;
             if (needSET == true) {
-                queryHeader = qSetToSource[queryKey];
+                std::map<DBKeyType, std::string>::const_iterator it = qSetToSource.find(queryKey);
+                queryHeader = (it != qSetToSource.end()) ? it->second : "";
             } else if (par.fullHeader) {
                 queryHeader = "\"";
                 queryHeader.append(headerData, qHeaderIndex[queryIndex].length - 2);
@@ -153,7 +154,8 @@ int createtsv(int argc, const char **argv, const Command &command) {
                             targetAccession = Util::parseFastaHeader(targetData);
                         }
                     } else {
-                        targetAccession = tSetToSource[targetKey];
+                        std::map<DBKeyType, std::string>::const_iterator it = tSetToSource.find(targetKey);
+                        targetAccession = (it != tSetToSource.end()) ? it->second : "";
                     }
                 } else {
                     targetAccession = dbKey;
