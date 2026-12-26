@@ -379,6 +379,12 @@ Parameters::Parameters():
     threadsandcompression.push_back(&PARAM_COMPRESSED);
     threadsandcompression.push_back(&PARAM_V);
 
+    // mergeclusters
+    mergeclusters.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    mergeclusters.push_back(&PARAM_THREADS);
+    mergeclusters.push_back(&PARAM_COMPRESSED);
+    mergeclusters.push_back(&PARAM_V);
+
     // createclusearchdb
     createclusearchdb.push_back(&PARAM_THREADS);
     createclusearchdb.push_back(&PARAM_COMPRESSED);

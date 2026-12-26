@@ -25,7 +25,18 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
 
     // init the structure for cluster merging
     // it has the size of all possible cluster (sequence amount)
-    std::list<size_t> *mergedClustering = new std::list<size_t>[dbr.getSize()];
+    // each cluster is a list from its first to its last member, linked by the next member of each sequence
+    size_t *firstMember = new(std::nothrow) size_t[dbr.getSize()];
+    Util::checkAllocation(firstMember, "Can not allocate firstMember memory in mergeclusters");
+    size_t *lastMember = new(std::nothrow) size_t[dbr.getSize()];
+    Util::checkAllocation(lastMember, "Can not allocate lastMember memory in mergeclusters");
+    size_t *nextMember = new(std::nothrow) size_t[dbr.getSize()];
+    Util::checkAllocation(nextMember, "Can not allocate nextMember memory in mergeclusters");
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < dbr.getSize(); i++) {
+        firstMember[i] = SIZE_MAX;
+        nextMember[i] = SIZE_MAX;
+    }
 
     // read the clustering from the first clustering step
     std::string firstClu = clusterings.front();
@@ -56,7 +67,12 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
                 Util::parseKey(data, keyBuffer);
                 DBKeyType key = Util::fast_atoi<DBKeyType>(keyBuffer);
                 size_t seqId = dbr.getId(key);
-                mergedClustering[cluId].push_back(seqId);
+                if (firstMember[cluId] == SIZE_MAX) {
+                    firstMember[cluId] = seqId;
+                } else {
+                    nextMember[lastMember[cluId]] = seqId;
+                }
+                lastMember[cluId] = seqId;
                 data = Util::skipLine(data);
             }
         }
@@ -95,8 +111,14 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
                     Util::parseKey(data, keyBuffer);
                     DBKeyType key = Util::fast_atoi<DBKeyType>(keyBuffer);
                     size_t seqId = dbr.getId(key);
-                    if (seqId != cluId) { // to avoid copies of the same cluster list
-                        mergedClustering[cluId].splice(mergedClustering[cluId].end(), mergedClustering[seqId]);
+                    if (seqId != cluId && firstMember[seqId] != SIZE_MAX) { // to avoid copies of the same cluster list
+                        if (firstMember[cluId] == SIZE_MAX) {
+                            firstMember[cluId] = firstMember[seqId];
+                        } else {
+                            nextMember[lastMember[cluId]] = firstMember[seqId];
+                        }
+                        lastMember[cluId] = lastMember[seqId];
+                        firstMember[seqId] = SIZE_MAX;
                     }
                     data = Util::skipLine(data);
                 }
@@ -128,13 +150,14 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
             progress.updateProgress();
 
             // no cluster for this representative
-            if (mergedClustering[i].empty())
+            if (firstMember[i] == SIZE_MAX) {
                 continue;
+            }
 
             // representative
             DBKeyType dbKey = dbr.getDbKey(i);
-            for (std::list<size_t>::iterator it = mergedClustering[i].begin(); it != mergedClustering[i].end(); ++it) {
-                char *tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(dbr.getDbKey(*it)), buffer);
+            for (size_t id = firstMember[i]; id != SIZE_MAX; id = nextMember[id]) {
+                char *tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(dbr.getDbKey(id)), buffer);
                 size_t length = tmpBuff - buffer - 1;
                 res.append(buffer, length);
                 res.push_back('\n');
@@ -147,7 +170,9 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
     dbw.close();
     dbr.close();
 
-    delete[] mergedClustering;
+    delete[] firstMember;
+    delete[] lastMember;
+    delete[] nextMember;
 
     return EXIT_SUCCESS;
 }
