@@ -33,7 +33,7 @@ struct statistics_t{
 struct hit_t {
     DBKeyType seqId;
     int prefScore;
-    unsigned short diagonal;
+    int diagonal;
 
     static bool compareHitsByScoreAndId(const hit_t &first, const hit_t &second){
         if (abs(first.prefScore) > abs(second.prefScore))
@@ -92,7 +92,7 @@ public:
         if (cols == 3) {
             result.seqId = Util::fast_atoi<DBKeyType>(wordCnt[0]);
             result.prefScore = Util::fast_atoi<int>(wordCnt[1]);
-            result.diagonal = static_cast<unsigned short>(Util::fast_atoi<short>(wordCnt[2]));
+            result.diagonal = Util::fast_atoi<int>(wordCnt[2]);
         } else {
             Debug(Debug::INFO) << "Invalid prefilter input: cols = " << cols << " wordCnt[0]: " << wordCnt[0] << "\n" ;
             EXIT(EXIT_FAILURE);
@@ -125,8 +125,7 @@ public:
         int score = static_cast<int>(h.prefScore);
         tmpBuff = Itoa::i32toa_sse2(score, tmpBuff);
         *(tmpBuff-1) = '\t';
-        int32_t diagonal = static_cast<short>(h.diagonal);
-        tmpBuff = Itoa::i32toa_sse2(diagonal, tmpBuff);
+        tmpBuff = Itoa::i32toa_sse2(h.diagonal, tmpBuff);
         *(tmpBuff-1) = '\n';
         *(tmpBuff) = '\0';
         return tmpBuff - basePos;
