@@ -42,7 +42,27 @@ public:
     static inline bool isMaster() {
         return rank == MASTER;
     }
+
+    class WaitWarning {
+    public:
+        WaitWarning();
+        void check(const std::string &what);
+        void reset();
+
+    private:
+        time_t start;
+        size_t nextSeconds;
+    };
+
+    static void publishRunFile(const std::string &file, const std::string &content);
+    static std::string waitForRunFile(const std::string &file);
     static std::string formatBytes(size_t bytes);
+    static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
+                                        const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());
+    static void gatherRepresentativeIndex(const std::string &db);
+    static void writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
+                                          std::vector<std::string> &threadBuffers, std::vector<std::vector<uint64_t> > &threadEntries, size_t &dataSize, size_t &indexSize);
+    static void closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize);
 };
 
 #endif
