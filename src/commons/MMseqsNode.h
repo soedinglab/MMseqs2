@@ -64,6 +64,40 @@ public:
     static void publishRunFile(const std::string &file, const std::string &content);
     static std::string waitForRunFile(const std::string &file);
 
+    struct ProgressFile {
+        ProgressFile() : fd(-1), isDirectoryRefreshChecked(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        ProgressFile(const ProgressFile &) = delete;
+        ProgressFile &operator=(const ProgressFile &) = delete;
+        ~ProgressFile();
+        void publish(const std::string &content);
+        bool read(std::string &content);
+        size_t read(char *data, size_t size, size_t offset);
+
+        std::string file;
+        int fd;
+        bool isDirectoryRefreshChecked;
+        bool isOpenedPerRead;
+        std::vector<char> buffer;
+        time_t invalidLineSince;
+        unsigned int invalidLineAttempts;
+
+    private:
+        void checkDirectoryRefresh();
+    };
+
+    static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
+    static size_t readExchangeIndexLines(ProgressFile &index, size_t firstLine, size_t wordsPerLine, std::vector<uint64_t> &lines);
+    static const size_t EXCHANGE_FILE_HEADER_SIZE = 2 * sizeof(uint64_t);
+    static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
+    static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
+                                  const std::vector<uint64_t> &line);
+    static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
+                                   size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
+    static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
+    static uint64_t getRecordChecksum(const char *data, size_t size);
+    static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
+    static void checkRecordChecksum(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
+
     static std::string barrier(const std::string &file, const std::string &content = "");
     static std::string removeOnceRead(const std::string &file, const std::string &content = "");
 
@@ -100,6 +134,44 @@ public:
     // host:device of a directory on local flash, empty otherwise
     static std::string getLocalDevice(const std::string &dir);
     static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodeCount = NULL);
+
+    struct ExchangeReader {
+        FILE *file;
+        std::string fileName;
+        size_t pos;
+        size_t end;
+        std::vector<char> buffer;
+        size_t bufferPos;
+        size_t bufferEnd;
+        size_t recordEnd;
+        size_t lastRecord;
+        char *ownRecords;
+        size_t punchEnd;
+        std::vector<char> encoded;
+        size_t encodedPos;
+        size_t encodedEnd;
+        ClusterPair previous;
+    };
+
+    // threadOffsets and cutOffsets become encoded offsets
+    static void encodeExchangeRecords(const char *records, std::vector<size_t> &threadOffsets, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd,
+                                      bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), std::vector<std::vector<char> > &threadRecords);
+
+    static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, const std::vector<size_t> &tail, size_t tableOffset);
+    static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
+    static void closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, size_t tableOffset);
+    static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
+    static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t lineBegin, size_t lineEnd);
+    static void keepOwnExchangeRecords(const std::string &exchange, char *records, size_t size);
+    static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::vector<size_t> &indexData);
+    static void openExchange(const std::string &index, const std::string &prefix, std::vector<ExchangeReader> &readers, std::vector<FILE *> &files);
+    static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory, size_t (*getRecordSize)(const char *, size_t),
+                                          bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
+                                          std::vector<char> &records, std::vector<size_t> *recordOffsets, const std::string &prefix);
+    static size_t readExchangeCompressedBlocks(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressedBlockSize,
+                                               size_t bufferBegin, size_t bufferEnd, char *buffer, std::vector<std::pair<size_t, size_t> > *compressedBlocks, const std::string &prefix);
+    static void closeExchangeFiles(std::vector<FILE *> &files, const std::string &prefix);
+    static std::string getSeedMemberRequestsFile(const std::string &db, size_t node);
     static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
                                         const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());
     static void gatherRepresentativeIndex(const std::string &db);
