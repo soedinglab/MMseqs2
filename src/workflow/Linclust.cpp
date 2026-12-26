@@ -190,6 +190,11 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     
+    if (DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) {
+        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") cannot be clustered with linclust.\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false && isNucleotide == false) {
         Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid and nucleotide databases only. "
                             << "Use --linclust-version 1 for profile input.\n";

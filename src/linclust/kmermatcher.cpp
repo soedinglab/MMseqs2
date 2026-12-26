@@ -2386,6 +2386,10 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
 
     MemoryMapped indexMap;
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        Debug(Debug::ERROR) << "Database " << par.db1 << " is a linfinity database (--createdb-mode 3), which this command does not support\n";
+        EXIT(EXIT_FAILURE);
+    }
     DBReader<DBKeyType> *seqDbrPtr;
     if (isLinfinity) {
         seqDbrPtr = new DBReader<DBKeyType>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
