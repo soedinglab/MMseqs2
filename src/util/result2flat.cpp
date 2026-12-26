@@ -51,19 +51,16 @@ int result2flat(int argc, const char **argv, const Command &command) {
 
         // write data
         char *data = dbr_data.getData(i, 0);
-        std::string dbKeyBuffer;
         const char * words[2];
         while (*data != '\0') {
             // dbKeyBuffer can contain sequence
             Util::getWordsOfLine(data, words, 2);
-            //Util::parseKey(data, dbKeyBuffer);
             char *target_header_data = NULL;
             size_t keyLen = 0;
             for(size_t  i = 0; i < DbValidator::resultDb.size(); i++){
                 if(Parameters::isEqualDbtype(dbr_data.getDbtype(), DbValidator::resultDb[i])  ) {
-                    keyLen = (words[1] - words[0]);
-                    dbKeyBuffer.append(words[0], keyLen);
-                    const DBKeyType dbKey = Util::fast_atoi<DBKeyType>(dbKeyBuffer.c_str());
+                    keyLen = Util::skipNoneWhitespace(words[0]);
+                    const DBKeyType dbKey = Util::fast_atoi<DBKeyType>(words[0]);
                     target_header_data = targetdb_header.getDataByDBKey(dbKey, 0);
                 }
             }
