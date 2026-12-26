@@ -46,6 +46,11 @@ void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide) {
         }
         par.linclustIterations = 1;
     }
+    if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
+        Debug(Debug::ERROR) << "--cluster-mode " << par.clusteringMode << " cannot be combined with --linclust-version 2 or linfinity databases. Use --cluster-mode "
+                            << Parameters::SET_COVER << ", " << Parameters::GREEDY << " or " << Parameters::GREEDY_MEM << "\n";
+        EXIT(EXIT_FAILURE);
+    }
 }
 
 void setLinclust2SecondIterationParameters(Parameters &par) {
@@ -111,6 +116,9 @@ int linclust(int argc, const char **argv, const Command& command) {
     if (par.switchConsensusRep && (isLinclust2 == false || isNucleotide)) {
         Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
+    }
+    if (par.alignerMode != Parameters::ALIGNER_MODE_FARRAR && isLinclust2) {
+        Debug(Debug::WARNING) << "--aligner-mode applies to align, --linclust-version 2 uses --align2clust-aligner-mode; ignoring.\n";
     }
     if (par.switchConsensusRep) {
         par.includeAlignFiles = true;
@@ -182,6 +190,12 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     
+    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false && isNucleotide == false) {
+        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid and nucleotide databases only. "
+                            << "Use --linclust-version 1 for profile input.\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     if (par.linclustVersion == 1) {
         cmd.addVariable("ALIGN_MODULE", isUngappedMode ? "rescorediagonal" : "align");
         // filter by diagonal in case of AA (do not filter for nucl, profiles, ...)
