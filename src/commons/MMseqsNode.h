@@ -171,13 +171,60 @@ public:
     static size_t readExchangeCompressedBlocks(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressedBlockSize,
                                                size_t bufferBegin, size_t bufferEnd, char *buffer, std::vector<std::pair<size_t, size_t> > *compressedBlocks, const std::string &prefix);
     static void closeExchangeFiles(std::vector<FILE *> &files, const std::string &prefix);
+
+    struct ClusterPairWriter {
+        ClusterPairWriter(const std::string &exchange, size_t pairCapacity, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                          std::vector<size_t> *balancedKeyOffsets = NULL);
+        ~ClusterPairWriter();
+        void add(DBKeyType repKey, DBKeyType memberKey) {
+            if (pairCount == pairCapacity) {
+                flush();
+            }
+            pairs[pairCount].repKey = repKey;
+            pairs[pairCount].memberKey = memberKey;
+            pairCount++;
+        }
+
+        void flush();
+        std::string close(const uint64_t *singletonBits = NULL, size_t firstKey = 0, size_t keyCount = 0);
+
+        const std::string exchange;
+        const std::string fileName;
+        FILE *file;
+        ClusterPair *pairs;
+        const size_t pairCapacity;
+        size_t pairCount;
+        bool (*compare)(const ClusterPair &, const ClusterPair &);
+        const std::vector<size_t> &nodeKeyOffsets;
+        std::vector<size_t> *balancedKeyOffsets;
+        std::vector<size_t> binOffsets;
+        std::vector<size_t> binByteOffsets;
+        std::vector<size_t> indexData;
+        size_t writtenSize;
+        size_t keptPairCount;
+    };
+
+    static std::string sendClusterPairs(const std::string &clu, bool withRepresentative, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                                        const std::string &exchange, const std::string &receivedIndex = "", const std::string &receivedPrefix = "",
+                                        uint64_t *representativeBits = NULL, const std::vector<size_t> &cluKeyOffsets = std::vector<size_t>(), size_t firstKey = 0, size_t keyCount = 0,
+                                        std::vector<size_t> *balancedKeyOffsets = NULL);
+    static void removeExchanges(const std::string &prefix, const std::string &lastExchange, const std::vector<std::string> &exchanges, const std::string &phaseTimes = "");
+    static size_t findSplitEnd(DBReader<DBKeyType> &cluDb, size_t splitBegin, size_t splitOffset, size_t splitSize, size_t splitEntries, size_t entryEnd);
     static std::string getSeedMemberRequestsFile(const std::string &db, size_t node);
+    static size_t findHeaderSplitEnd(DBReader<DBKeyType> &headers, size_t keyBegin, size_t keyEnd, size_t splitSize);
+
+    static uint64_t *readRepresentativeBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount);
     static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
                                         const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());
     static void gatherRepresentativeIndex(const std::string &db);
+
+    static std::vector<size_t> getClusterKeyOffsets(const std::string &barrierFile, const std::string &clu, size_t keyCount, const std::string &firstKeySource = "");
+    static std::vector<size_t> getBalancedClusterKeyOffsets(const std::string &file, const std::string &clu, size_t keyCount);
+    static void readClusterKeys(const std::string &clu, const std::vector<size_t> &cluKeyOffsets, size_t keyBegin, size_t keyEnd, std::vector<DBKeyType> &keys);
     static void writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
                                           std::vector<std::string> &threadBuffers, std::vector<std::vector<uint64_t> > &threadEntries, size_t &dataSize, size_t &indexSize);
     static void closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize);
+    static void writeClustering(const std::string &index, const std::string &prefix, const std::string &clu, const uint64_t *singletonBits, size_t firstKey, size_t keyCount);
 };
 
 #endif

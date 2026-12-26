@@ -1178,6 +1178,26 @@ void MMseqsNode::closeExchangeFiles(std::vector<FILE *> &files, const std::strin
     }
 }
 
+static const size_t BALANCE_BINS_PER_NODE = 1024;
+
+static size_t getBinKey(size_t keyEnd, size_t bin) {
+    size_t binCount = BALANCE_BINS_PER_NODE * MMseqsNode::nodeCount;
+    return keyEnd / binCount * bin + keyEnd % binCount * bin / binCount;
+}
+
+static void addBinOffsets(const ClusterPair *pairs, size_t pairCount, bool (*compare)(const ClusterPair &, const ClusterPair &), size_t keyEnd, std::vector<size_t> &binOffsets) {
+    size_t binCount = BALANCE_BINS_PER_NODE * MMseqsNode::nodeCount;
+    size_t flushBegin = binOffsets.size();
+    binOffsets.resize(flushBegin + binCount + 1);
+#pragma omp parallel for schedule(static)
+    for (size_t bin = 0; bin < binCount; bin++) {
+        DBKeyType binKey = static_cast<DBKeyType>(getBinKey(keyEnd, bin));
+        ClusterPair binFirstPair = { binKey, binKey };
+        binOffsets[flushBegin + bin] = std::lower_bound(pairs, pairs + pairCount, binFirstPair, compare) - pairs;
+    }
+    binOffsets[flushBegin + binCount] = pairCount;
+}
+
 // 0 resets, else key delta + 1 and zigzag delta
 void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> &threadOffsets, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd,
                                        bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), std::vector<std::vector<char> > &threadRecords) {
@@ -1250,6 +1270,173 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
     }
 }
 
+static void writeEncodedPairs(const ClusterPair *pairs, size_t pairCount, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd, bool (*compare)(const ClusterPair &, const ClusterPair &),
+                              FILE *file, const std::string &fileName, std::vector<size_t> &threadOffsets) {
+    int threads = Parameters::getInstance().threads;
+    threadOffsets.resize(threads + 1);
+    for (int thread = 0; thread <= threads; thread++) {
+        threadOffsets[thread] = pairCount * thread / threads * sizeof(ClusterPair);
+    }
+    std::vector<std::vector<char> > threadRecords;
+    MMseqsNode::encodeExchangeRecords((const char *) pairs, threadOffsets, cutOffsets, skipBegin, skipEnd, true, compare, threadRecords);
+    for (int thread = 0; thread < threads; thread++) {
+        if (fwrite(threadRecords[thread].data(), 1, threadRecords[thread].size(), file) != threadRecords[thread].size()) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << ". Please check the free disk space\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+static size_t writePairs(ClusterPair *pairs, size_t pairCount, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                         FILE *file, const std::string &fileName, std::vector<size_t> &indexData, size_t &writtenSize, size_t ownPairLimit) {
+    std::vector<size_t> nodeOffsets(MMseqsNode::nodeCount + 1, pairCount * sizeof(ClusterPair));
+    for (size_t node = 0; node < MMseqsNode::nodeCount; node++) {
+        ClusterPair nodeFirstPair = { static_cast<DBKeyType>(nodeKeyOffsets[node]), static_cast<DBKeyType>(nodeKeyOffsets[node]) };
+        nodeOffsets[node] = (std::lower_bound(pairs, pairs + pairCount, nodeFirstPair, compare) - pairs) * sizeof(ClusterPair);
+    }
+
+    size_t ownBegin = nodeOffsets[MMseqsNode::rank] / sizeof(ClusterPair);
+    size_t ownEnd = ownBegin + std::min(nodeOffsets[MMseqsNode::rank + 1] / sizeof(ClusterPair) - ownBegin, ownPairLimit);
+    std::vector<size_t> threadOffsets;
+    writeEncodedPairs(pairs, pairCount, nodeOffsets, ownBegin * sizeof(ClusterPair), ownEnd * sizeof(ClusterPair), compare, file, fileName, threadOffsets);
+    if (ownBegin > 0) {
+        memmove(pairs, pairs + ownBegin, (ownEnd - ownBegin) * sizeof(ClusterPair));
+    }
+    // one index line per thread group
+    size_t threads = threadOffsets.size() - 1;
+    size_t lineCount = std::max((size_t) 1, threads / MMseqsNode::nodeCount);
+    for (size_t line = 0; line < lineCount; line++) {
+        MMseqsNode::addExchangeFlush(indexData, writtenSize, nodeOffsets, threadOffsets[threads * line / lineCount], threadOffsets[threads * (line + 1) / lineCount]);
+    }
+    return ownEnd - ownBegin;
+}
+
+MMseqsNode::ClusterPairWriter::ClusterPairWriter(const std::string &exchange, size_t pairCapacity, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                                                 std::vector<size_t> *balancedKeyOffsets)
+    : exchange(exchange), fileName(exchange + "." + SSTR(rank)), file(FileUtil::openAndDelete(fileName.c_str(), "w")), pairs(static_cast<ClusterPair *>(malloc(pairCapacity * sizeof(ClusterPair)))),
+      pairCapacity(pairCapacity), pairCount(0), compare(compare), nodeKeyOffsets(nodeKeyOffsets), balancedKeyOffsets(balancedKeyOffsets), writtenSize(0), keptPairCount(0) {
+    Util::checkAllocation(pairs, "Can not allocate pairs memory in ClusterPairWriter");
+}
+
+MMseqsNode::ClusterPairWriter::~ClusterPairWriter() {
+    free(pairs);
+}
+
+void MMseqsNode::ClusterPairWriter::flush() {
+    SORT_PARALLEL(pairs, pairs + pairCount, compare);
+    if (balancedKeyOffsets != NULL) {
+        addBinOffsets(pairs, pairCount, compare, nodeKeyOffsets[nodeCount], binOffsets);
+        // each bin decodes on its own
+        std::vector<size_t> binCutOffsets(binOffsets.end() - BALANCE_BINS_PER_NODE * nodeCount - 1, binOffsets.end());
+        for (size_t bin = 0; bin < binCutOffsets.size(); bin++) {
+            binCutOffsets[bin] *= sizeof(ClusterPair);
+        }
+        std::vector<size_t> threadOffsets;
+        writeEncodedPairs(pairs, pairCount, binCutOffsets, 0, 0, compare, file, fileName, threadOffsets);
+        binByteOffsets.insert(binByteOffsets.end(), binCutOffsets.begin(), binCutOffsets.end());
+        pairCount = 0;
+        return;
+    }
+
+    size_t ownPairCount = writePairs(pairs, pairCount, compare, nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCapacity - keptPairCount);
+    if (ownPairCount > 0) {
+        ClusterPair *ownPairs = static_cast<ClusterPair *>(malloc(ownPairCount * sizeof(ClusterPair)));
+        Util::checkAllocation(ownPairs, "Can not allocate own pairs memory in ClusterPairWriter");
+        memcpy(ownPairs, pairs, ownPairCount * sizeof(ClusterPair));
+        keepOwnExchangeRecords(exchange, (char *) ownPairs, ownPairCount * sizeof(ClusterPair));
+        keptPairCount += ownPairCount;
+    }
+    pairCount = 0;
+}
+
+std::string MMseqsNode::ClusterPairWriter::close(const uint64_t *singletonBits, size_t firstKey, size_t keyCount) {
+    SORT_PARALLEL(pairs, pairs + pairCount, compare);
+    if (balancedKeyOffsets != NULL) {
+        addBinOffsets(pairs, pairCount, compare, nodeKeyOffsets[nodeCount], binOffsets);
+        size_t binCount = BALANCE_BINS_PER_NODE * nodeCount;
+        size_t keyEnd = nodeKeyOffsets[nodeCount];
+        std::vector<uint64_t> binLines(binCount, 0);
+#pragma omp parallel for schedule(static)
+        for (size_t bin = 0; bin < binCount; bin++) {
+            for (size_t binOffset = bin; binOffset < binOffsets.size(); binOffset += binCount + 1) {
+                binLines[bin] += binOffsets[binOffset + 1] - binOffsets[binOffset];
+            }
+            size_t from = std::max(firstKey, getBinKey(keyEnd, bin));
+            size_t to = std::min(firstKey + keyCount, getBinKey(keyEnd, bin + 1));
+            if (singletonBits != NULL && from < to) {
+                binLines[bin] += Util::countSetBits(singletonBits, from - firstKey, to - firstKey);
+            }
+        }
+
+        std::string binFile = exchange + ".bins";
+        publishRunFile(binFile + "." + SSTR(rank), std::string((const char *) binLines.data(), binCount * sizeof(uint64_t)));
+        std::vector<uint64_t> nodeBinOffsets(nodeCount + 1, binCount);
+        if (isMaster()) {
+            std::string nodeBinLines = gatherRunFiles(binFile + ".");
+            std::fill(binLines.begin(), binLines.end(), 0);
+            for (size_t i = 0; i < nodeCount * binCount; i++) {
+                uint64_t lineCount;
+                memcpy(&lineCount, nodeBinLines.data() + i * sizeof(uint64_t), sizeof(uint64_t));
+                binLines[i % binCount] += lineCount;
+            }
+            uint64_t totalLines = 0;
+            for (size_t bin = 0; bin < binCount; bin++) {
+                totalLines += binLines[bin];
+            }
+            nodeBinOffsets[0] = 0;
+            size_t bin = 0;
+            uint64_t linesBefore = 0;
+            for (size_t node = 1; node < nodeCount; node++) {
+                while (linesBefore * nodeCount < totalLines * node) {
+                    linesBefore += binLines[bin++];
+                }
+                nodeBinOffsets[node] = bin;
+            }
+            publishRunFile(binFile, std::string((const char *) nodeBinOffsets.data(), nodeBinOffsets.size() * sizeof(uint64_t)));
+        }
+
+        std::string cutOffsets = waitForRunFile(binFile);
+        removeOnceRead(binFile);
+        memcpy(nodeBinOffsets.data(), cutOffsets.data(), nodeBinOffsets.size() * sizeof(uint64_t));
+        balancedKeyOffsets->resize(nodeCount + 1);
+        for (size_t node = 0; node <= nodeCount; node++) {
+            (*balancedKeyOffsets)[node] = getBinKey(keyEnd, nodeBinOffsets[node]);
+        }
+
+        std::vector<size_t> nodeOffsets(nodeCount + 1);
+        size_t lineCount = std::max((size_t) 1, static_cast<size_t>(Parameters::getInstance().threads) / nodeCount);
+        for (size_t flushBegin = 0; flushBegin < binByteOffsets.size(); flushBegin += binCount + 1) {
+            for (size_t node = 0; node <= nodeCount; node++) {
+                nodeOffsets[node] = binByteOffsets[flushBegin + nodeBinOffsets[node]];
+            }
+            for (size_t line = 0; line < lineCount; line++) {
+                addExchangeFlush(indexData, writtenSize, nodeOffsets, binByteOffsets[flushBegin + binCount * line / lineCount], binByteOffsets[flushBegin + binCount * (line + 1) / lineCount]);
+            }
+        }
+        std::vector<size_t>().swap(binOffsets);
+        std::vector<size_t>().swap(binByteOffsets);
+    }
+
+    size_t ownPairCount = 0;
+    if (pairCount > 0) {
+        ownPairCount = writePairs(pairs, pairCount, compare, (balancedKeyOffsets != NULL) ? *balancedKeyOffsets : nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCapacity - keptPairCount);
+        pairCount = 0;
+    }
+    if (ownPairCount > 0) {
+        pairs = static_cast<ClusterPair *>(realloc(pairs, ownPairCount * sizeof(ClusterPair)));
+        Util::checkAllocation(pairs, "Can not shrink pairs memory in ClusterPairWriter");
+        keepOwnExchangeRecords(exchange, (char *) pairs, ownPairCount * sizeof(ClusterPair));
+    } else {
+        Util::releasePages(pairs, pairCapacity * sizeof(ClusterPair));
+        free(pairs);
+    }
+    pairs = NULL;
+    return closeExchange(file, fileName, exchange + ".index", indexData);
+}
+
+static const size_t CLUSTER_SPLIT_MEMORY_DIVISOR = 16;
+static const size_t RECEIVED_MEMORY_DIVISOR = 64;
+
 static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size_t firstKey, size_t keyCount) {
     FILE *file = FileUtil::openAndDelete(bitsFile.c_str(), "w");
     uint64_t header[2] = { firstKey, keyCount };
@@ -1259,6 +1446,275 @@ static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size
         EXIT(EXIT_FAILURE);
     }
     FileUtil::closeSharedFile(file, bitsFile);
+}
+
+static bool readEntryKeys(DBReader<DBKeyType> &cluDb, DBReader<DBKeyType>::Index &entry, size_t memoryLimit, std::vector<char> &buffer, std::vector<DBKeyType> &keys) {
+    buffer.resize(std::min(memoryLimit / CLUSTER_SPLIT_MEMORY_DIVISOR, BatchReader::MAX_INFLIGHT_READ_SIZE));
+    // without the trailing '\0'
+    size_t size = std::min(buffer.size() - 1, entry.length - 1);
+    if (size == 0) {
+        std::vector<char>().swap(buffer);
+        return false;
+    }
+    cluDb.readData(entry.offset, size, buffer.data());
+    size_t keySize = size;
+    while (buffer[keySize - 1] != '\n') {
+        keySize--;
+    }
+    buffer[keySize] = '\0';
+    keys.clear();
+    char keyBuffer[255];
+    for (char *data = buffer.data(); *data != '\0'; data = Util::skipLine(data)) {
+        Util::parseKey(data, keyBuffer);
+        keys.push_back(Util::fast_atoi<DBKeyType>(keyBuffer));
+    }
+    entry.offset += keySize;
+    entry.length -= keySize;
+    return true;
+}
+
+// members with an entry have repKey DB_KEY_INVALID
+static void sendMembersWithoutEntry(MMseqsNode::ClusterPairWriter &pairWriter, const ClusterPair *pairs, size_t pairCount, uint64_t *representativeBits, size_t firstKey) {
+    for (size_t i = 0; i < pairCount; i++) {
+        if (pairs[i].repKey != DB_KEY_INVALID) {
+            pairWriter.add(pairs[i].repKey, pairs[i].memberKey);
+            representativeBits[(pairs[i].memberKey - firstKey) / 64] &= ~(1ULL << ((pairs[i].memberKey - firstKey) % 64));
+        }
+    }
+}
+
+// empty if its first entry is larger than splitSize
+size_t MMseqsNode::findSplitEnd(DBReader<DBKeyType> &cluDb, size_t splitBegin, size_t splitOffset, size_t splitSize, size_t splitEntries, size_t entryEnd) {
+    size_t sizeEnd = (splitOffset + splitSize >= cluDb.getDataSize()) ? cluDb.getSize() : cluDb.findEntryByOffset(splitOffset + splitSize + 1) - 1;
+    return std::min(std::min(sizeEnd, splitBegin + splitEntries), entryEnd);
+}
+
+// halve until the names and two words per key fit in splitSize
+size_t MMseqsNode::findHeaderSplitEnd(DBReader<DBKeyType> &headers, size_t keyBegin, size_t keyEnd, size_t splitSize) {
+    while (keyEnd - keyBegin > 1 && headers.getHeadersSize(keyBegin, keyEnd) + (keyEnd - keyBegin) * 2 * sizeof(uint64_t) > splitSize) {
+        keyEnd = keyBegin + (keyEnd - keyBegin) / 2;
+    }
+    return keyEnd;
+}
+
+std::string MMseqsNode::sendClusterPairs(const std::string &clu, bool withRepresentative, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                                         const std::string &exchange, const std::string &receivedIndex, const std::string &receivedPrefix,
+                                         uint64_t *representativeBits, const std::vector<size_t> &cluKeyOffsets, size_t firstKey, size_t keyCount,
+                                         std::vector<size_t> *balancedKeyOffsets) {
+    std::vector<ExchangeReader> receivedReaders;
+    std::vector<FILE *> receivedFiles;
+    if (receivedPrefix.empty() == false) {
+        openExchange(receivedIndex, receivedPrefix, receivedReaders, receivedFiles);
+    }
+
+    size_t memoryLimit = Util::computeMemory(Parameters::getInstance().splitMemoryLimit);
+    ClusterPairWriter pairWriter(exchange, memoryLimit / 4 / sizeof(ClusterPair), compare, nodeKeyOffsets, balancedKeyOffsets);
+
+    std::vector<DBKeyType> repKeys;
+    std::vector<size_t> pairOffsets;
+    std::vector<char> received;
+    std::vector<char> entryBuffer;
+    std::vector<DBKeyType> streamedKeys;
+    std::vector<size_t> cluNodes;
+    for (size_t node = 0; node < nodeCount; node++) {
+        if (cluKeyOffsets.empty() ? node == rank : std::max(firstKey, cluKeyOffsets[node]) < std::min(firstKey + keyCount, cluKeyOffsets[node + 1])) {
+            cluNodes.push_back(node);
+        }
+    }
+    PrintedProgress progress;
+    for (size_t i = 0; i < cluNodes.size(); i++) {
+        size_t node = cluNodes[i];
+        DBReader<DBKeyType> cluDb((clu + "." + SSTR(node)).c_str(), (clu + ".index." + SSTR(node)).c_str(), Parameters::getInstance().threads,
+                                  DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+        cluDb.open(DBReader<DBKeyType>::NOSORT);
+        size_t entryBegin = cluKeyOffsets.empty() ? 0 : cluDb.findEntryByKey(firstKey);
+        size_t entryEnd = cluKeyOffsets.empty() ? cluDb.getSize() : cluDb.findEntryByKey(firstKey + keyCount);
+        size_t splitSize = memoryLimit / CLUSTER_SPLIT_MEMORY_DIVISOR;
+        size_t splitEntries = std::max((size_t) 1, memoryLimit / CLUSTER_SPLIT_MEMORY_DIVISOR / (2 * sizeof(uint64_t) + 2 * sizeof(size_t)));
+        std::vector<DBKeyType> entryKeys;
+        DBReader<DBKeyType>::Index streamedEntry;
+        size_t splitOffset = (entryBegin < entryEnd) ? cluDb.getIndexEntry(entryBegin).offset : 0;
+        for (size_t splitBegin = entryBegin, splitEnd = findSplitEnd(cluDb, entryBegin, splitOffset, splitSize, splitEntries, entryEnd), nextSplitEnd; splitBegin < entryEnd; splitBegin = splitEnd, splitEnd = nextSplitEnd) {
+            printProgress(progress, 0, i * (entryEnd - entryBegin) + splitBegin - entryBegin, cluNodes.size() * (entryEnd - entryBegin));
+            bool isStreamed = splitEnd == splitBegin;
+            if (isStreamed) {
+                streamedEntry = cluDb.getIndexEntry(splitBegin);
+                entryKeys.assign(1, streamedEntry.id);
+                splitOffset += streamedEntry.length;
+                splitEnd++;
+            } else {
+                cluDb.loadData(splitBegin, splitEnd);
+                entryKeys.resize(splitEnd - splitBegin);
+#pragma omp parallel for schedule(static) reduction(+:splitOffset)
+                for (size_t i = splitBegin; i < splitEnd; i++) {
+                    entryKeys[i - splitBegin] = cluDb.getDbKey(i);
+                    splitOffset += cluDb.getEntryLen(i);
+                }
+            }
+
+            nextSplitEnd = findSplitEnd(cluDb, splitEnd, splitOffset, splitSize, splitEntries, entryEnd);
+            if (nextSplitEnd > splitEnd) {
+                cluDb.prefetchData(splitEnd, nextSplitEnd);
+            }
+            repKeys = entryKeys;
+            if (representativeBits != NULL) {
+                for (size_t i = 0; i < entryKeys.size(); i++) {
+                    representativeBits[(entryKeys[i] - firstKey) / 64] &= ~(1ULL << ((entryKeys[i] - firstKey) % 64));
+                }
+            }
+
+            ClusterPair splitLast = { entryKeys.back(), entryKeys.back() };
+            size_t receivedCount;
+            while ((receivedCount = readExchangeRecordsUpTo(receivedReaders, memoryLimit / RECEIVED_MEMORY_DIVISOR, NULL, ClusterPair::compareByMember, splitLast, received, NULL, receivedPrefix)) > 0) {
+                ClusterPair *receivedPairs = (ClusterPair *) received.data();
+                SORT_PARALLEL(receivedPairs, receivedPairs + receivedCount, ClusterPair::compareByMember);
+#pragma omp parallel for schedule(static)
+                for (size_t i = 0; i < receivedCount; i++) {
+                    DBKeyType memberKey = receivedPairs[i].memberKey;
+                    size_t entry = std::lower_bound(entryKeys.begin(), entryKeys.end(), memberKey) - entryKeys.begin();
+                    bool isEntry = entry < entryKeys.size() && entryKeys[entry] == memberKey;
+                    if (isEntry == false && representativeBits == NULL) {
+                        Debug(Debug::ERROR) << "Key " << memberKey << " is not a representative of " << clu << "\n";
+                        EXIT(EXIT_FAILURE);
+                    }
+                    if (isEntry) {
+                        repKeys[entry] = receivedPairs[i].repKey;
+                        receivedPairs[i].repKey = DB_KEY_INVALID;
+                    }
+                }
+                if (representativeBits != NULL) {
+                    sendMembersWithoutEntry(pairWriter, receivedPairs, receivedCount, representativeBits, firstKey);
+                }
+            }
+            if (isStreamed) {
+                while (readEntryKeys(cluDb, streamedEntry, memoryLimit, entryBuffer, streamedKeys)) {
+                    for (size_t i = 0; i < streamedKeys.size(); i++) {
+                        if (withRepresentative || streamedKeys[i] != entryKeys[0]) {
+                            pairWriter.add(repKeys[0], streamedKeys[i]);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            pairOffsets.resize(splitEnd - splitBegin + 1);
+            pairOffsets[0] = 0;
+#pragma omp parallel
+            {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+#pragma omp for schedule(dynamic, 100)
+                for (size_t i = splitBegin; i < splitEnd; i++) {
+                    pairOffsets[i - splitBegin + 1] = Util::countLines(cluDb.getData(i, thread_idx), cluDb.getEntryLen(i)) - (withRepresentative ? 0 : 1);
+                }
+            }
+            for (size_t i = 1; i < pairOffsets.size(); i++) {
+                pairOffsets[i] += pairOffsets[i - 1];
+            }
+            for (size_t firstEntry = splitBegin; firstEntry < splitEnd;) {
+                size_t firstPair = pairOffsets[firstEntry - splitBegin];
+                size_t endEntry = splitBegin + (std::upper_bound(pairOffsets.begin() + (firstEntry - splitBegin) + 1, pairOffsets.end(),
+                                                                       firstPair + pairWriter.pairCapacity - pairWriter.pairCount) - pairOffsets.begin()) - 1;
+                if (endEntry == firstEntry) {
+                    pairWriter.flush();
+                    continue;
+                }
+#pragma omp parallel
+                {
+                    unsigned int thread_idx = 0;
+#ifdef OPENMP
+                    thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                    char keyBuffer[255];
+#pragma omp for schedule(dynamic, 100)
+                    for (size_t i = firstEntry; i < endEntry; i++) {
+                        DBKeyType entryKey = cluDb.getDbKey(i);
+                        char *data = cluDb.getData(i, thread_idx);
+                        size_t pairOffset = pairWriter.pairCount + pairOffsets[i - splitBegin] - firstPair;
+                        while (*data != '\0') {
+                            Util::parseKey(data, keyBuffer);
+                            DBKeyType key = Util::fast_atoi<DBKeyType>(keyBuffer);
+                            if (withRepresentative || key != entryKey) {
+                                pairWriter.pairs[pairOffset].repKey = repKeys[i - splitBegin];
+                                pairWriter.pairs[pairOffset].memberKey = key;
+                                pairOffset++;
+                            }
+                            data = Util::skipLine(data);
+                        }
+                    }
+                }
+                pairWriter.pairCount += pairOffsets[endEntry - splitBegin] - firstPair;
+                firstEntry = endEntry;
+            }
+        }
+        cluDb.close();
+    }
+    printProgress(progress, 0, 1, 1);
+
+    ClusterPair lastPair = { DB_KEY_INVALID, DB_KEY_INVALID };
+    size_t receivedCount;
+    while ((receivedCount = readExchangeRecordsUpTo(receivedReaders, memoryLimit / RECEIVED_MEMORY_DIVISOR, NULL, ClusterPair::compareByMember, lastPair, received, NULL, receivedPrefix)) > 0) {
+        if (representativeBits == NULL) {
+            Debug(Debug::ERROR) << "Key " << ((ClusterPair *) received.data())->memberKey << " is not a representative of " << clu << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        sendMembersWithoutEntry(pairWriter, (ClusterPair *) received.data(), receivedCount, representativeBits, firstKey);
+    }
+    closeExchangeFiles(receivedFiles, receivedPrefix);
+    if (balancedKeyOffsets != NULL && representativeBits != NULL) {
+        writeKeyBits(exchange + ".bits." + SSTR(rank), representativeBits, firstKey, keyCount);
+    }
+    return pairWriter.close(representativeBits, firstKey, keyCount);
+}
+
+static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
+    size_t firstWord = (from - fileFirstKey) / 64;
+    std::vector<uint64_t> fileBits((to - 1 - fileFirstKey) / 64 + 1 - firstWord);
+    FileUtil::preadAll(fd, fileName.c_str(), (char *) fileBits.data(), fileBits.size() * sizeof(uint64_t), fileOffset + firstWord * sizeof(uint64_t));
+    for (size_t word = 0; word < fileBits.size(); word++) {
+        size_t wordKey = fileFirstKey + (firstWord + word) * 64;
+        uint64_t value = fileBits[word];
+        value &= (wordKey < from) ? ~0ULL << (from - wordKey) : ~0ULL;
+        value &= (to - wordKey < 64) ? (1ULL << (to - wordKey)) - 1 : ~0ULL;
+        if (wordKey < firstKey) {
+            value >>= firstKey - wordKey;
+        }
+        size_t bit = (wordKey < firstKey) ? 0 : wordKey - firstKey;
+        bits[bit / 64] |= value << (bit % 64);
+        if (bit % 64 != 0) {
+            bits[bit / 64 + 1] |= value >> (64 - bit % 64);
+        }
+    }
+}
+
+uint64_t *MMseqsNode::readRepresentativeBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount) {
+    size_t words = (keyCount + 63) / 64 + 1;
+    uint64_t *bits = new(std::nothrow) uint64_t[words];
+    Util::checkAllocation(bits, "Can not allocate representative bit memory");
+    memset(bits, 0, words * sizeof(uint64_t));
+    for (size_t node = 0; node + 1 < fileKeyOffsets.size(); node++) {
+        size_t from = std::max(firstKey, fileKeyOffsets[node]);
+        size_t to = std::min(firstKey + keyCount, fileKeyOffsets[node + 1]);
+        if (from >= to) {
+            continue;
+        }
+        std::string bitsFile = db + ".bits." + SSTR(node);
+        FILE *file = FileUtil::openSharedFile(bitsFile, "r");
+        uint64_t keyRange[2];
+        FileUtil::preadAll(fileno(file), bitsFile.c_str(), (char *) keyRange, sizeof(keyRange), 0);
+        if (keyRange[0] > from || keyRange[0] + keyRange[1] < to) {
+            Debug(Debug::ERROR) << bitsFile << " does not hold the keys " << from << " to " << to << ". Run all steps on the same number of nodes\n";
+            EXIT(EXIT_FAILURE);
+        }
+        readKeyBits(fileno(file), bitsFile, sizeof(keyRange), keyRange[0], from, to, firstKey, bits);
+        if (fclose(file) != 0) {
+            Debug(Debug::ERROR) << "Cannot close " << bitsFile << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+    return bits;
 }
 
 void MMseqsNode::writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
@@ -1283,6 +1739,106 @@ void MMseqsNode::writeRepresentativeBits(const std::string &db, DBReader<DBKeyTy
 void MMseqsNode::gatherRepresentativeIndex(const std::string &db) {
     if (isMaster()) {
         FileUtil::publishFile(db + ".index", gatherRunFiles(db + ".index."));
+    }
+}
+
+std::vector<size_t> MMseqsNode::getClusterKeyOffsets(const std::string &barrierFile, const std::string &clu, size_t keyCount, const std::string &firstKeySource) {
+    std::string cluIndex = firstKeySource.empty() ? clu + ".index." + SSTR(rank) : firstKeySource;
+    FILE *handle = FileUtil::openSharedFile(cluIndex, "r");
+    uint64_t firstPair[2];
+    if (fread(firstPair, sizeof(uint64_t), 2, handle) != 2 || fclose(handle) != 0) {
+        Debug(Debug::ERROR) << "Cannot read " << cluIndex << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::string firstKeys = barrier(barrierFile, SSTR(firstPair[0]) + "\n");
+    removeOnceRead(barrierFile);
+    std::vector<size_t> offsets(nodeCount + 1, keyCount);
+    char *line = (char *) firstKeys.c_str();
+    for (size_t node = 0; node < nodeCount; node++, line = Util::skipLine(line)) {
+        offsets[node] = Util::fast_atoi<size_t>(line);
+    }
+    for (size_t node = nodeCount; node > 0; node--) {
+        offsets[node - 1] = std::min(offsets[node - 1], offsets[node]);
+    }
+    return offsets;
+}
+
+std::vector<size_t> MMseqsNode::getBalancedClusterKeyOffsets(const std::string &file, const std::string &clu, size_t keyCount) {
+    if (isMaster()) {
+        std::vector<size_t> partOffsets(nodeCount + 1, 0);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t node = 0; node < nodeCount; node++) {
+            DBReader<DBKeyType> cluDb((clu + "." + SSTR(node)).c_str(), (clu + ".index." + SSTR(node)).c_str(), 1, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+            cluDb.open(DBReader<DBKeyType>::NOSORT);
+            partOffsets[node + 1] = cluDb.getDataSize();
+            cluDb.close();
+        }
+        for (size_t node = 0; node < nodeCount; node++) {
+            partOffsets[node + 1] += partOffsets[node];
+        }
+
+        std::vector<size_t> splitFirstKeys(nodeCount, keyCount);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t split = 1; split < nodeCount; split++) {
+            size_t offset = partOffsets[nodeCount] * split / nodeCount;
+            size_t node = std::upper_bound(partOffsets.begin(), partOffsets.end(), offset) - partOffsets.begin() - 1;
+            if (node == nodeCount) {
+                continue;
+            }
+            DBReader<DBKeyType> cluDb((clu + "." + SSTR(node)).c_str(), (clu + ".index." + SSTR(node)).c_str(), 1, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+            cluDb.open(DBReader<DBKeyType>::NOSORT);
+            size_t entry = cluDb.findEntryByOffset(offset - partOffsets[node]);
+            splitFirstKeys[split] = (entry < cluDb.getSize()) ? static_cast<size_t>(cluDb.getIndexEntry(entry).id) : static_cast<size_t>(cluDb.getIndexEntry(cluDb.getSize() - 1).id) + 1;
+            cluDb.close();
+        }
+        std::string firstKeys;
+        for (size_t split = 1; split < nodeCount; split++) {
+            firstKeys += SSTR(splitFirstKeys[split]) + "\n";
+        }
+        publishRunFile(file, firstKeys);
+    }
+
+    std::string firstKeys = waitForRunFile(file);
+    removeOnceRead(file);
+    std::vector<size_t> offsets(nodeCount + 1, keyCount);
+    offsets[0] = 0;
+    char *line = (char *) firstKeys.c_str();
+    for (size_t node = 1; node < nodeCount; node++, line = Util::skipLine(line)) {
+        offsets[node] = Util::fast_atoi<size_t>(line);
+    }
+    return offsets;
+}
+
+void MMseqsNode::readClusterKeys(const std::string &clu, const std::vector<size_t> &cluKeyOffsets, size_t keyBegin, size_t keyEnd, std::vector<DBKeyType> &keys) {
+    keys.clear();
+    size_t pairsPerRead = 1024 * 1024 / (2 * sizeof(uint64_t));
+    for (size_t node = 0; node < nodeCount; node++) {
+        size_t from = std::max(keyBegin, cluKeyOffsets[node]);
+        size_t to = std::min(keyEnd, cluKeyOffsets[node + 1]);
+        if (from >= to) {
+            continue;
+        }
+        std::string cluData = clu + "." + SSTR(node);
+        std::string cluIndex = clu + ".index." + SSTR(node);
+        DBReader<DBKeyType> cluDb(cluData.c_str(), cluIndex.c_str(), 1, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+        cluDb.open(DBReader<DBKeyType>::NOSORT);
+        size_t entryBegin = cluDb.findEntryByKey(from);
+        size_t entryEnd = cluDb.findEntryByKey(to);
+        size_t nodeKeysBegin = keys.size();
+        keys.resize(nodeKeysBegin + entryEnd - entryBegin);
+#pragma omp parallel
+        {
+            std::vector<uint64_t> indexPairs(2 * pairsPerRead);
+#pragma omp for schedule(dynamic, 1)
+            for (size_t entry = entryBegin; entry < entryEnd; entry += pairsPerRead) {
+                size_t pairCount = std::min(pairsPerRead, entryEnd - entry);
+                cluDb.readIndexPairs(entry, entry + pairCount, indexPairs.data());
+                for (size_t i = 0; i < pairCount; i++) {
+                    keys[nodeKeysBegin + entry - entryBegin + i] = indexPairs[2 * i];
+                }
+            }
+        }
+        cluDb.close();
     }
 }
 
@@ -1317,4 +1873,156 @@ void MMseqsNode::closeClusterFiles(FILE *dataFile, const std::string &dataFileNa
         FileUtil::closeSharedFile(dataFile, dataFileName);
     }
     FileUtil::closeSharedFile(indexFile, indexFileName);
+}
+
+static DBKeyType getLastRepKey(const ClusterPair *pairs, const ClusterPair *singletons, size_t pairsBefore, size_t singletonsBefore) {
+    bool isPair = singletonsBefore == 0 || (pairsBefore > 0 && ClusterPair::compareByRep(singletons[singletonsBefore - 1], pairs[pairsBefore - 1]));
+    return isPair ? pairs[pairsBefore - 1].repKey : singletons[singletonsBefore - 1].repKey;
+}
+
+template <typename Pair, typename Compare>
+static size_t getMergePathSplit(const Pair *first, size_t firstCount, const Pair *second, size_t secondCount, size_t mergedCount, Compare compare) {
+    size_t low = mergedCount - std::min(mergedCount, secondCount);
+    size_t high = std::min(mergedCount, firstCount);
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (compare(second[mergedCount - mid - 1], first[mid])) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    return low;
+}
+
+void MMseqsNode::writeClustering(const std::string &index, const std::string &prefix, const std::string &clu, const uint64_t *singletonBits, size_t firstKey, size_t keyCount) {
+    const Parameters &par = Parameters::getInstance();
+    std::vector<ExchangeReader> repReaders;
+    std::vector<FILE *> repFiles;
+    openExchange(index, prefix, repReaders, repFiles);
+
+    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+    std::string resultDb = clu + "." + SSTR(rank);
+    std::string resultIndex = clu + ".index." + SSTR(rank);
+    FILE *dataFile = FileUtil::openAndDelete(resultDb.c_str(), "w");
+    FILE *indexFile = FileUtil::openAndDelete(resultIndex.c_str(), "w");
+    size_t dataSize = 0;
+    size_t indexSize = 0;
+    BatchWriter batchWriter(memoryLimit / 16, par.threads, fileno(dataFile));
+
+    std::vector<char> records;
+    std::vector<ClusterPair> singletons;
+    std::vector<size_t> threadSingletonOffsets(par.threads + 1, 0);
+    std::vector<std::string> threadBuffers(par.threads);
+    std::vector<std::vector<uint64_t> > threadEntries(par.threads);
+    DBKeyType previousRepKey = DB_KEY_INVALID;
+    size_t splitKeys = std::max((size_t) 1, memoryLimit / 16 / sizeof(ClusterPair));
+    size_t keyEnd = firstKey + keyCount;
+    PrintedProgress progress;
+    for (size_t splitBegin = firstKey; splitBegin < keyEnd; splitBegin += splitKeys) {
+        size_t splitEnd = std::min(keyEnd, splitBegin + splitKeys);
+        ClusterPair lastPair = { static_cast<DBKeyType>(splitEnd - 1), DB_KEY_INVALID };
+        size_t nextSingletonKey = splitBegin;
+        size_t pairCount;
+        do {
+            pairCount = readExchangeRecordsUpTo(repReaders, memoryLimit / 8, NULL, ClusterPair::compareByRep, lastPair, records, NULL, prefix);
+            ClusterPair *pairs = (ClusterPair *) records.data();
+            SORT_PARALLEL(pairs, pairs + pairCount, ClusterPair::compareByRep);
+            singletons.clear();
+            if (singletonBits != NULL) {
+                size_t singletonEnd = (pairCount > 0) ? std::max(nextSingletonKey, (size_t) (pairs[pairCount - 1].repKey + 1)) : splitEnd;
+                size_t bitBegin = nextSingletonKey - firstKey;
+                size_t bitEnd = singletonEnd - firstKey;
+                size_t wordBegin = bitBegin / 64;
+                size_t wordCount = (bitEnd + 63) / 64 - wordBegin;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int thread = 0; thread < par.threads; thread++) {
+                    threadSingletonOffsets[thread + 1] = Util::countSetBits(singletonBits, std::max(bitBegin, (wordBegin + wordCount * thread / par.threads) * 64),
+                                                                            std::min(bitEnd, (wordBegin + wordCount * (thread + 1) / par.threads) * 64));
+                }
+                for (int thread = 0; thread < par.threads; thread++) {
+                    threadSingletonOffsets[thread + 1] += threadSingletonOffsets[thread];
+                }
+                singletons.resize(threadSingletonOffsets[par.threads]);
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int thread = 0; thread < par.threads; thread++) {
+                    size_t singleton = threadSingletonOffsets[thread];
+                    for (size_t word = wordBegin + wordCount * thread / par.threads; word < wordBegin + wordCount * (thread + 1) / par.threads; word++) {
+                        uint64_t bits = singletonBits[word] & ((word == wordBegin) ? ~0ULL << (bitBegin % 64) : ~0ULL);
+                        if (bitEnd - word * 64 < 64) {
+                            bits &= (1ULL << (bitEnd - word * 64)) - 1;
+                        }
+                        for (; bits != 0; bits &= bits - 1) {
+                            DBKeyType key = firstKey + word * 64 + __builtin_ctzll(bits);
+                            singletons[singleton].repKey = key;
+                            singletons[singleton].memberKey = key;
+                            singleton++;
+                        }
+                    }
+                }
+                nextSingletonKey = std::max(nextSingletonKey, singletonEnd);
+            }
+
+            size_t singletonCount = singletons.size();
+            size_t writeCount = pairCount + singletonCount;
+            if (writeCount == 0) {
+                break;
+            }
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int thread = 0; thread < par.threads; thread++) {
+                std::string &data = threadBuffers[thread];
+                std::vector<uint64_t> &entries = threadEntries[thread];
+                data.clear();
+                entries.clear();
+                char buffer[32];
+                size_t begin = writeCount * thread / par.threads;
+                size_t end = writeCount * (thread + 1) / par.threads;
+                size_t singleton = getMergePathSplit(singletons.data(), singletonCount, pairs, pairCount, begin, ClusterPair::compareByRep);
+                size_t pair = begin - singleton;
+                size_t endSingleton = getMergePathSplit(singletons.data(), singletonCount, pairs, pairCount, end, ClusterPair::compareByRep);
+                size_t endPair = end - endSingleton;
+                DBKeyType repKey = (begin > 0) ? getLastRepKey(pairs, singletons.data(), pair, singleton) : previousRepKey;
+                while (pair < endPair || singleton < endSingleton) {
+                    const ClusterPair &next = (singleton == endSingleton || (pair < endPair && ClusterPair::compareByRep(pairs[pair], singletons[singleton]))) ? pairs[pair++] : singletons[singleton++];
+                    if (next.repKey != repKey) {
+                        if (repKey != DB_KEY_INVALID) {
+                            data.push_back('\0');
+                        }
+                        repKey = next.repKey;
+                        entries.push_back(static_cast<uint64_t>(repKey));
+                        entries.push_back(data.size());
+                        char *tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(repKey), buffer);
+                        *(tmpBuff - 1) = '\n';
+                        data.append(buffer, tmpBuff - buffer);
+                    }
+                    if (next.memberKey != repKey) {
+                        char *tmpBuff = Itoa::u64toa_sse2(static_cast<uint64_t>(next.memberKey), buffer);
+                        *(tmpBuff - 1) = '\n';
+                        data.append(buffer, tmpBuff - buffer);
+                    }
+                }
+            }
+            writeClusterThreadEntries(batchWriter, dataFile, resultDb, indexFile, resultIndex, threadBuffers, threadEntries, dataSize, indexSize);
+            previousRepKey = getLastRepKey(pairs, singletons.data(), pairCount, singletonCount);
+            printProgress(progress, 0, previousRepKey + 1 - firstKey, keyCount);
+        } while (pairCount > 0);
+    }
+    printProgress(progress, 0, 1, 1);
+
+    batchWriter.waitForWrites();
+    if (previousRepKey != DB_KEY_INVALID) {
+        FileUtil::pwriteAll(fileno(dataFile), resultDb.c_str(), "\0", 1, dataSize);
+        dataSize++;
+    }
+    closeClusterFiles(dataFile, resultDb, indexFile, resultIndex, dataSize, indexSize);
+    closeExchangeFiles(repFiles, prefix);
+}
+
+void MMseqsNode::removeExchanges(const std::string &prefix, const std::string &lastExchange, const std::vector<std::string> &exchanges, const std::string &phaseTimes) {
+    barrier(prefix + ".merged");
+    FileUtil::remove((lastExchange + "." + SSTR(rank)).c_str());
+    for (size_t i = 0; isMaster() && i < exchanges.size(); i++) {
+        FileUtil::remove((exchanges[i] + ".index").c_str());
+    }
+    printPhaseTimes(removeOnceRead(prefix + ".merged", phaseTimes));
 }
