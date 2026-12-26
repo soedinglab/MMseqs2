@@ -19,16 +19,31 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->clustHash = true;
 }
 
-void setLinclust2AutomagicParameters(Parameters &par) {
+void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide) {
     const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_KMER_PER_SEQ_SCALE.wasSet == false) {
+        par.kmersPerSequenceScale.values.nucleotide(0.1f);
+    }
     if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
-        if (nonSymetric) {
+        if (nonSymetric && isNucleotide) {
+            par.adjIteration = 2;
+        } else if (nonSymetric) {
             par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
+        } else if (isNucleotide) {
+            par.includeAdjacency = false;
+            par.adjIteration = 0;
         } else {
             par.adjIteration = (par.seqIdThr <= 0.5f) ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
         }
     }
     if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+    if (isNucleotide && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
         par.linclustIterations = 1;
     }
 }
@@ -64,12 +79,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.parseParameters(argc, argv, command, false, 0, 0);
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
-    if (isNucleotide && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
-        if (par.PARAM_LINCLUST_VERSION.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-version 2 does not support nucleotide databases; using --linclust-version 1.\n";
-        }
-        par.linclustVersion = Parameters::LINCLUST_VERSION1;
-    }
     const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
     if (isNucleotide == false && isLinclust2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
@@ -99,8 +108,8 @@ int linclust(int argc, const char **argv, const Command& command) {
     // Optionally switch to profile-consensus representatives after clustering.
     // This reuses the representative-to-member alignments, so force their creation.
     const bool writeAlnFiles = par.PARAM_INCLUDE_ALIGN_FILES.wasSet;
-    if (par.switchConsensusRep && par.linclustVersion != Parameters::LINCLUST_VERSION2) {
-        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2; ignoring.\n";
+    if (par.switchConsensusRep && (isLinclust2 == false || isNucleotide)) {
+        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
     }
     if (par.switchConsensusRep) {
@@ -155,7 +164,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (isLinclust2) {
-        setLinclust2AutomagicParameters(par);
+        setLinclust2AutomagicParameters(par, isNucleotide);
     }
 
     if (kmerSizeWasSet == false) {
