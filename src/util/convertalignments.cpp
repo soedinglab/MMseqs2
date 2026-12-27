@@ -63,6 +63,14 @@ void printSeqBasedOnAln(std::string &out, const char *seq, unsigned int offset,
     }
 }
 
+// startPos and endPos are 0-based, reverse strand hits have startPos > endPos
+static int getReadingFrame(int startPos, int endPos, int seqLen) {
+    if (startPos <= endPos) {
+        return startPos % 3 + 1;
+    }
+    return -1 * ((seqLen - 1 - startPos) % 3 + 1);
+}
+
 /*
 query       Query sequence label
 target      Target sequenc label
@@ -86,8 +94,8 @@ qheader     Header of Query sequence
 theader     Header of Target sequence
 qaln        Aligned query sequence with gaps
 taln        Aligned target sequence with gaps
-qframe      Query frame (-3 to +3)
-tframe      Target frame (-3 to +3)
+qframe      Query frame (-3 to +3, 0 for proteins)
+tframe      Target frame (-3 to +3, 0 for proteins)
 mismatch    Number of mismatches
 qcov        Fraction of query sequence covered by alignment
 tcov        Fraction of target sequence covered by alignment
@@ -354,6 +362,12 @@ int convertalignments(int argc, const char **argv, const Command &command) {
         std::string complementBuffer;
         complementBuffer.reserve(1024);
 
+        std::string qAlnBuffer;
+        qAlnBuffer.reserve(1024);
+
+        std::string tAlnBuffer;
+        tAlnBuffer.reserve(1024);
+
         const TaxonNode * taxonNode = NULL;
 
 #pragma omp  for schedule(dynamic, 10)
@@ -541,11 +555,13 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                         break;
                                     case Parameters::OUTFMT_CIGAR:
                                         if(isTranslatedSearch == true && targetNucs == true && queryNucs == true ){
+                                            // keep res.backtrace, the columns after this one need it in amino acids
                                             Matcher::result_t::protein2nucl(res.backtrace, newBacktrace);
-                                            res.backtrace = newBacktrace;
+                                            result.append(newBacktrace);
+                                            newBacktrace.clear();
+                                        } else {
+                                            result.append(res.backtrace);
                                         }
-                                        result.append(SSTR(res.backtrace));
-                                        newBacktrace.clear();
                                         break;
                                     case Parameters::OUTFMT_QSEQ:
                                         if (queryProfile) {
@@ -641,26 +657,20 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                         float pPositive = 0;
                                         int matchCount = 0;
                                         if (res.backtrace.empty() == false) {
-                                            int qPos = res.qStartPos;
-                                            int tPos = res.dbStartPos;
-                                            std::string unpackedBt = Matcher::uncompressAlignment(res.backtrace);
+                                            // use the aligned residues, positions can be on the reverse strand or in codons
+                                            const std::string unpackedBt = Matcher::uncompressAlignment(res.backtrace);
+                                            qAlnBuffer.clear();
+                                            printSeqBasedOnAln(qAlnBuffer, queryProfile ? queryProfData.c_str() : querySeqData, res.qStartPos,
+                                                               unpackedBt, false, (res.qStartPos > res.qEndPos),
+                                                               (isTranslatedSearch == true && queryNucs == true), translateNucl);
+                                            tAlnBuffer.clear();
+                                            printSeqBasedOnAln(tAlnBuffer, targetProfile ? targetProfData.c_str() : targetSeqData, res.dbStartPos,
+                                                               unpackedBt, true, (res.dbStartPos > res.dbEndPos),
+                                                               (isTranslatedSearch == true && targetNucs == true), translateNucl);
                                             for (size_t pos = 0; pos < unpackedBt.size(); pos++) {
-                                                switch (unpackedBt[pos]) {
-                                                    case 'M': {
-                                                        char qRes = queryProfile ? queryProfData[qPos] : querySeqData[qPos];
-                                                        char tRes = targetProfile ? targetProfData[tPos] : targetSeqData[tPos];
-                                                        pPositive += (subMat->subMatrix[subMat->aa2num[(int)qRes]][subMat->aa2num[(int)tRes]] > 0);
-                                                        matchCount += 1;
-                                                        qPos++;
-                                                        tPos++;
-                                                        break;
-                                                    }
-                                                    case 'D':
-                                                        tPos++;
-                                                        break;
-                                                    case 'I':
-                                                        qPos++;
-                                                        break;
+                                                if (unpackedBt[pos] == 'M') {
+                                                    pPositive += (subMat->subMatrix[subMat->aa2num[(int)qAlnBuffer[pos]]][subMat->aa2num[(int)tAlnBuffer[pos]]] > 0);
+                                                    matchCount += 1;
                                                 }
                                             }
                                             pPositive /= static_cast<float>(matchCount);
@@ -668,26 +678,12 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                         result.append(SSTR(pPositive));
                                         break;
                                     }
-                                    case Parameters::OUTFMT_QFRAME: {
-                                        int frame;
-                                        if (res.qStartPos <= res.qEndPos) {
-                                            frame = (res.qStartPos - 1) % 3 + 1;
-                                        } else {
-                                            frame = -1 * ((res.qLen - res.qStartPos) % 3 + 1);
-                                        }
-                                        result.append(SSTR(frame));
+                                    case Parameters::OUTFMT_QFRAME:
+                                        result.append(SSTR(queryNucs ? getReadingFrame(res.qStartPos, res.qEndPos, res.qLen) : 0));
                                         break;
-                                    }
-                                    case Parameters::OUTFMT_TFRAME: {
-                                        int frame;
-                                        if (res.dbStartPos <= res.dbEndPos) {
-                                            frame = (res.dbStartPos - 1) % 3 + 1;
-                                        } else {
-                                            frame = -1 * ((res.dbLen - res.dbStartPos) % 3 + 1);
-                                        }
-                                        result.append(SSTR(frame));
+                                    case Parameters::OUTFMT_TFRAME:
+                                        result.append(SSTR(targetNucs ? getReadingFrame(res.dbStartPos, res.dbEndPos, res.dbLen) : 0));
                                         break;
-                                    } 
                                 }
                                 if (i < outcodes.size() - 1) {
                                     result.push_back('\t');
