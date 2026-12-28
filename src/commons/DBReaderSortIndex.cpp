@@ -147,7 +147,7 @@ void DBReader<DBKeyType>::sortIndex(bool isSortedById) {
     } else if (accessType == LINEAR_ACCCESS) {
         // do not sort if its already in correct order
         bool isSortedByOffset = true;
-        size_t prevOffset = index[0].offset;
+        size_t prevOffset = (size > 0) ? index[0].offset : 0;
         for (size_t i = 0; i < size; i++) {
             isSortedByOffset &= (prevOffset <= index[i].offset);
             prevOffset = index[i].offset;

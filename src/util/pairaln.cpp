@@ -265,6 +265,9 @@ int pairaln(int argc, const char **argv, const Command& command) {
             taxonToPair.clear();
             progress.updateProgress();
 
+            if (fileToKeys[fileNumber].empty()) {
+                continue;
+            }
             if (keepChainResults) {
                 chainResults.resize(fileToKeys[fileNumber].size());
             }

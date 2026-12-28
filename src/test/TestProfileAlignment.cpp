@@ -776,19 +776,13 @@ int main (int, const char**) {
         }
     }
     PSSMCalculator::Profile pssmRet = pssmCalculator.computePSSMFromMSA(setSize,centerSeqSize, (const char **) msaSequence, false, 0.0);
-    const char * sequence = pssmRet.pssm;
-    char * data = new char[centerSeqSize*20+1];
-    for (size_t i = 0; i < centerSeqSize*20; i++) {
-        // Avoid a null byte result
-        std::cout << (int)sequence[i] << std::endl;
-        data[i] = sequence[i] ^ 0x80;
-    }
-    data[centerSeqSize*20] = '\0';
+    Sequence centerSeq(centerSeqSize, Parameters::DBTYPE_AMINO_ACIDS, &subMat, 0, false, false);
+    centerSeq.mapSequence(0, 0, msaSeq[0], centerSeqSize);
+    std::string profileData;
+    pssmRet.toBuffer(centerSeq, subMat, profileData);
 
-    //const char* sequence = profile.c_str();
-//    std::cout << sequence << "";
     Sequence* s = new Sequence(10000, Parameters::DBTYPE_HMM_PROFILE, &subMat, kmer_size, true, true);
-    s->mapSequence(0,0,data, strlen(data));
+    s->mapSequence(0, 0, profileData.c_str(), centerSeqSize);
     s->printProfile();
     Sequence* dbSeq = new Sequence(10000, Parameters::DBTYPE_AMINO_ACIDS, &subMat, kmer_size, true, true);
     //dbSeq->mapSequence(1,"lala2",ref_seq);
