@@ -89,10 +89,15 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     }
     std::sort(qid_vec.begin(), qid_vec.end());
 
-    DBReader<DBKeyType> aReader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+    const bool filterBc = par.expandFilterClusters;
+    const bool needASeq = (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE);
+    const bool needCSeq = (returnAlnRes == false || filterBc || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE);
+
+    DBReader<DBKeyType> aReader(par.db1.c_str(), par.db1Index.c_str(), par.threads,
+                                needASeq ? (DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA) : DBReader<DBKeyType>::USE_INDEX);
     aReader.open(DBReader<DBKeyType>::NOSORT);
     const int aSeqDbType = aReader.getDbtype();
-    if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
+    if (needASeq && par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
         aReader.readMmapedDataInMemory();
     }
 
@@ -105,9 +110,10 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     IndexReader *resultBcReaderIdx = NULL;
     if (Parameters::isEqualDbtype(FileUtil::parseDbType(par.db2.c_str()), Parameters::DBTYPE_INDEX_DB)) {
         bool touch = (par.preloadMode != Parameters::PRELOAD_MODE_MMAP);
-        cReaderIdx = new IndexReader(par.db2, par.threads,
+        cReaderIdx = new IndexReader(par.db2, needCSeq ? par.threads : 1,
                                      IndexReader::SRC_SEQUENCES,
-                                     (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
+                                     (needCSeq && touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                     needCSeq ? (DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA) : DBReader<DBKeyType>::USE_INDEX);
         cReader = cReaderIdx->sequenceReader;
         DBReader<DBKeyType> *sharedIndex = (par.db2 == par.db4) ? cReaderIdx->index : NULL;
         resultBcReaderIdx = new IndexReader(par.db4, par.threads,
@@ -117,10 +123,12 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                                             sharedIndex);
         resultBcReader = resultBcReaderIdx->sequenceReader;
     } else {
-        cReader = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-        cReader->open(DBReader<DBKeyType>::NOSORT);
-        if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
-            cReader->readMmapedDataInMemory();
+        if (needCSeq) {
+            cReader = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+            cReader->open(DBReader<DBKeyType>::NOSORT);
+            if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
+                cReader->readMmapedDataInMemory();
+            }
         }
 
         resultBcReader = new DBReader<DBKeyType>(par.db4.c_str(), par.db4Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
@@ -129,7 +137,7 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
             resultBcReader->readMmapedDataInMemory();
         }
     }
-    const int cSeqDbType = cReader->getDbtype();
+    const int cSeqDbType = (cReader != NULL) ? cReader->getDbtype() : FileUtil::parseDbType(par.db2.c_str());
     if (Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_HMM_PROFILE) && Parameters::isEqualDbtype(cSeqDbType, Parameters::DBTYPE_HMM_PROFILE)) {
         Debug(Debug::ERROR) << "Profile-profile is currently not supported\n";
         return EXIT_FAILURE;
@@ -155,12 +163,8 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     BacktraceTranslator translator;
     SubstitutionMatrix subMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, par.scoreBias);
 
-    const bool filterBc = par.expandFilterClusters;
     EvalueComputation *evaluer = NULL;
-    ProbabilityMatrix *probMatrix = NULL;
-    if (returnAlnRes == false) {
-        probMatrix = new ProbabilityMatrix(subMat);
-    } else {
+    if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
         evaluer = new EvalueComputation(cReader->getAminoAcidDBSize(), &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
     }
     Debug::Progress progress(resultAbReader->getSize());
@@ -171,12 +175,14 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
 
-        const size_t aMaxSeqLen = std::min<size_t>(par.maxSeqLen, aReader.getMaxSeqLen());
-        Sequence aSeq(aMaxSeqLen, aSeqDbType, &subMat, 0, false, par.compBiasCorrection);
-        Sequence cSeq(par.maxSeqLen, cSeqDbType, &subMat, 0, false, false);
-        Sequence* bSeq = NULL;
+        const size_t aMaxSeqLen = aReader.getMaxSeqLen();
+        const size_t cMaxSeqLen = needCSeq ? cReader->getMaxSeqLen() : 0;
+        const size_t msaMaxSeqLen = filterBc ? std::max(aMaxSeqLen, cMaxSeqLen) : aMaxSeqLen;
+        Sequence aSeq(needASeq ? aMaxSeqLen : 1, aSeqDbType, &subMat, 0, false, par.compBiasCorrection);
+        Sequence cSeq(needCSeq ? cMaxSeqLen : 1, cSeqDbType, &subMat, 0, false, false);
+        Sequence *bSeq = NULL;
         if (filterBc) {
-            bSeq = new Sequence(par.maxSeqLen, cSeqDbType, &subMat, 0, false, false);
+            bSeq = new Sequence(cMaxSeqLen, cSeqDbType, &subMat, 0, false, false);
         }
 
         MultipleAlignment *aligner = NULL;
@@ -188,9 +194,9 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         std::string result;
 
         if (returnAlnRes == false || filterBc) {
-            aligner = new MultipleAlignment(par.maxSeqLen, &subMat);
+            aligner = new MultipleAlignment(msaMaxSeqLen, &subMat);
             if (par.filterMsa || filterBc) {
-                filter = new MsaFilter(par.maxSeqLen, 300, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+                filter = new MsaFilter(msaMaxSeqLen, 300, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
             }
             subSeqSet.reserve(300);
         }
@@ -198,18 +204,20 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         if (returnAlnRes == false) {
             // TODO: is this right?
             calculator = new PSSMCalculator(
-                &subMat, par.maxSeqLen, 300, par.pcmode, par.pca, par.pcb
+                &subMat, aMaxSeqLen, 300, par.pcmode, par.pca, par.pcb
 #ifdef GAP_POS_SCORING
                 , par.gapOpen.values.aminoacid()
                 , par.gapPseudoCount
 #endif
             );
-            masker = new Masker(subMat);
-            result.reserve(par.maxSeqLen * Sequence::PROFILE_READIN_SIZE);
+            if (par.maskProfile == true) {
+                masker = new Masker(subMat);
+            }
+            result.reserve(aMaxSeqLen * Sequence::PROFILE_READIN_SIZE);
             seqSet.reserve(300);
         }
 
-        size_t compBufferSize = (par.maxSeqLen + 1) * sizeof(float);
+        size_t compBufferSize = (aMaxSeqLen + 1) * sizeof(float);
         float *compositionBias = NULL;
         if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
             compositionBias = (float*)malloc(compBufferSize);
@@ -234,20 +242,21 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
 
             DBKeyType queryKey = resultAbReader->getDbKey(i);
 
-            size_t aSeqId = aReader.getId(queryKey);
-            if (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+            if (needASeq) {
+                size_t aSeqId = aReader.getId(queryKey);
                 aSeq.mapSequence(aSeqId, queryKey, aReader.getData(aSeqId, thread_idx), aReader.getSeqLen(aSeqId));
             }
 
-            if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE
-                && par.compBiasCorrection == true
-                && Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_AMINO_ACIDS)) {
-                if ((size_t)aSeq.L >= compBufferSize) {
+            if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+                if ((size_t)aSeq.L * sizeof(float) >= compBufferSize) {
                     compBufferSize = (size_t)aSeq.L * 1.5 * sizeof(float);
                     compositionBias = (float*)realloc(compositionBias, compBufferSize);
                     memset(compositionBias, 0, compBufferSize);
                 }
-                SubstitutionMatrix::calcLocalAaBiasCorrection(&subMat, aSeq.numSequence, aSeq.L, compositionBias, par.compBiasCorrectionScale);
+                if (par.compBiasCorrection == true
+                    && Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_AMINO_ACIDS)) {
+                    SubstitutionMatrix::calcLocalAaBiasCorrection(&subMat, aSeq.numSequence, aSeq.L, compositionBias, par.compBiasCorrectionScale);
+                }
             }
 
             char *data = resultAbReader->getData(i, thread_idx);
@@ -446,9 +455,6 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     }
 
     writer.close(returnAlnRes == false);
-    if (probMatrix != NULL) {
-        delete probMatrix;
-    }
     if (evaluer != NULL) {
         delete evaluer;
     }
@@ -458,11 +464,11 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     } else {
         delete resultBcReaderIdx;
     }
-    if (cReaderIdx == NULL) {
+    if (cReaderIdx != NULL) {
+        delete cReaderIdx;
+    } else if (cReader != NULL) {
         cReader->close();
         delete cReader;
-    } else {
-        delete cReaderIdx;
     }
     resultAbReader->close();
     delete resultAbReader;
