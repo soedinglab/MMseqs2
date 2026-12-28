@@ -5,7 +5,8 @@
 #include "Util.h"
 #include "Parameters.h"
 
-#include <map>
+#include <algorithm>
+#include <vector>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -44,63 +45,53 @@ int subtractdbs(int argc, const char **argv, const Command& command) {
         char key[255];
         std::string result;
         result.reserve(100000);
+        std::vector<DBKeyType> excluded;
+        excluded.reserve(10000);
 
 #pragma omp  for schedule(dynamic, 10)
         for (size_t id = 0; id < leftDbr.getSize(); id++) {
             progress.updateProgress();
-            std::map<DBKeyType, bool> elementLookup;
+            excluded.clear();
             const char *leftData = leftDbr.getData(id, thread_idx);
             DBKeyType leftDbKey = leftDbr.getDbKey(id);
 
-            // fill element id look up with left side elementLookup
-            {
-                char *data = (char *) leftData;
-                while (*data != '\0') {
-                    Util::parseKey(data, key);
-                    DBKeyType dbKey = Util::fast_atoi<DBKeyType>(key);
-                    double evalue = 0.0;
-                    const size_t columns = Util::getWordsOfLine(data, entry, 255);
-                    // its an aln result (parse e-value)
-                    if (columns >= Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
-                        evalue = strtod(entry[3], NULL);
-                    }
-                    if (evalue <= evalThreshold) {
-                        elementLookup[dbKey] = true;
-                    }
-                    data = Util::skipLine(data);
-                }
-            }
-            // get all data for the leftDbkey from rightDbr
-            // check if right ids are in elementsId
-            char *data = rightDbr.getDataByDBKey(leftDbKey, thread_idx);
-
-            if (data != NULL) {
+            char *rightData = rightDbr.getDataByDBKey(leftDbKey, thread_idx);
+            if (rightData != NULL) {
+                char *data = rightData;
                 while (*data != '\0') {
                     Util::parseKey(data, key);
                     DBKeyType element = Util::fast_atoi<DBKeyType>(key);
                     double evalue = 0.0;
-                    const size_t columns = Util::getWordsOfLine(data, entry, 255);
+                    const size_t columns = Util::getWordsOfLine(data, entry, Matcher::ALN_RES_WITHOUT_BT_COL_CNT);
                     if (columns >= Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
                         evalue = strtod(entry[3], NULL);
                     }
                     if (evalue <= evalThreshold) {
-                        elementLookup[element] = false;
+                        excluded.push_back(element);
                     }
                     data = Util::skipLine(data);
                 }
+                std::sort(excluded.begin(), excluded.end());
             }
-            // write only elementLookup that are not found in rightDbr (id != UINT_MAX)
-            {
-                char *data = (char *) leftData;
-                while (*data != '\0') {
-                    char *start = data;
-                    data = Util::skipLine(data);
-                    Util::parseKey(start, key);
-                    DBKeyType elementIdx = Util::fast_atoi<DBKeyType>(key);
-                    if (elementLookup[elementIdx]) {
-                        result.append(start, data - start);
-                    }
+
+            char *data = (char *) leftData;
+            while (*data != '\0') {
+                char *start = data;
+                data = Util::skipLine(data);
+                Util::parseKey(start, key);
+                DBKeyType elementIdx = Util::fast_atoi<DBKeyType>(key);
+                if (std::binary_search(excluded.begin(), excluded.end(), elementIdx)) {
+                    continue;
                 }
+                double evalue = 0.0;
+                const size_t columns = Util::getWordsOfLine(start, entry, Matcher::ALN_RES_WITHOUT_BT_COL_CNT);
+                if (columns >= Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
+                    evalue = strtod(entry[3], NULL);
+                }
+                if (!(evalue <= evalThreshold)) {
+                    continue;
+                }
+                result.append(start, data - start);
             }
 
             writer.writeData(result.c_str(), result.length(), leftDbKey, thread_idx);
