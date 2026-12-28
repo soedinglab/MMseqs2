@@ -109,21 +109,12 @@ if [ -n "${REMOVE_TMP}" ]; then
     "$MMSEQS" rmdb "${TMP_PATH}/orfs_aa" ${VERBOSITY}
     if [ -n "${ORF_FILTER}" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/orfs_pref" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/orfs_aln" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/orfs_filter" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/orfs_filter_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/orfs_pref" "${TMP_PATH}/orfs_aln" "${TMP_PATH}/orfs_filter" \
+            "${TMP_PATH}/orfs_filter_h" ${VERBOSITY}
         rm -f "${TMP_PATH}/orfs_aln.list"
     fi
-     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/orfs_tax" ${VERBOSITY}
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/orfs_tax_aln" ${VERBOSITY}
-     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/orfs_h_swapped" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/orfs_tax" "${TMP_PATH}/orfs_tax_aln" "${TMP_PATH}/orfs_h_swapped" ${VERBOSITY}
 
     if [ "${TAX_OUTPUT}" = "1" ] || [ "${TAX_OUTPUT}" = "2" ]; then
           # shellcheck disable=SC2086

@@ -106,19 +106,8 @@ fi
 
 if [ -n "$REMOVE_TMP" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/query_seqs" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/clu_redundancy" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/input_step_redundancy" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/perf" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
-        # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_off" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/clu" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/query_seqs" "${TMP_PATH}/clu_redundancy" "${TMP_PATH}/input_step_redundancy" \
+        "${TMP_PATH}/perf" "${TMP_PATH}/aln" "${TMP_PATH}/aln_off" "${TMP_PATH}/clu" ${VERBOSITY}
 
     rm -f "${TMP_PATH}/nucleotide_clustering.sh"
 fi

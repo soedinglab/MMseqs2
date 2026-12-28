@@ -44,9 +44,7 @@ fi
 if [ -n "${REMOVE_TMP}" ]; then
     rmdir "${TMP_PATH}/search"
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/result" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aggregate" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/result" "${TMP_PATH}/aggregate" ${VERBOSITY}
     rm -f "${TMP_PATH}/multihitsearch.sh"
 fi
 

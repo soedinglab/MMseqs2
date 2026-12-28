@@ -107,7 +107,7 @@ while [ "${FIRST_INDEX_LINE}" -le "${TOTAL_NUM_PROFILES}" ]; do
         # shellcheck disable=SC2086
         ${RUNNER} "$MMSEQS" prefilter "${PROFILEDB}" "${INPUT}" "${TMP_PATH}/pref" ${PREFILTER_PAR} \
             || fail "prefilter died"
-        touch "${TMP_PATH}/pref.done"
+        : > "${TMP_PATH}/pref.done"
     fi
 
     # count the number of hits for all profiles in current step chunk
@@ -131,7 +131,7 @@ while [ "${FIRST_INDEX_LINE}" -le "${TOTAL_NUM_PROFILES}" ]; do
             || fail "align died"
         # shellcheck disable=SC2086
         "$MMSEQS" rmdb "${TMP_PATH}/pref" ${VERBOSITY}
-        touch "${TMP_PATH}/aln.done"
+        : > "${TMP_PATH}/aln.done"
     fi
 
 
@@ -144,7 +144,7 @@ while [ "${FIRST_INDEX_LINE}" -le "${TOTAL_NUM_PROFILES}" ]; do
         "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY} || fail "rmdb aln died"
         # shellcheck disable=SC2086
         "$MMSEQS" mvdb "${TMP_PATH}/aln_filt" "${TMP_PATH}/aln" ${VERBOSITY} || fail "mv aln_filt aln died"
-        touch "${TMP_PATH}/aln.done"
+        : > "${TMP_PATH}/aln.done"
     fi
 
 
@@ -193,9 +193,7 @@ fi
 
 if [ -n "$REMOVE_TMP" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_merged" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${PROFILEDB}" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/aln_merged" "${PROFILEDB}" ${VERBOSITY}
     CURR_STEP=0
     while [ "${CURR_STEP}" -le "${STEP}" ]; do
         if [ -f "${TMP_PATH}/aln_${CURR_STEP}.checkpoint" ]; then

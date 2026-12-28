@@ -84,11 +84,7 @@ if [ -n "$REMOVE_TMP" ]; then
   STEP=0
   while [ "$STEP" -lt "$NUM_IT" ]; do
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_$STEP" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/profile_$STEP" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" "${TMP_PATH}/aln_$STEP" "${TMP_PATH}/profile_$STEP" ${VERBOSITY}
     STEP=$((STEP+1))
   done
   rm -f "$TMP_PATH/iterativepp.sh"

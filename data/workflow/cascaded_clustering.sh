@@ -185,11 +185,8 @@ elif [ "$CLUSTER_MODULE" = "cluster1" ]; then
             "$MMSEQS" mvdb "${TMP_PATH}/clu" "$2" ${VERBOSITY}
             if [ -n "$REMOVE_TMP" ]; then
                 # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_not_accepted_swap" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_not_accepted" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
+                "$MMSEQS" rmdb "${TMP_PATH}/clu_not_accepted_swap" "${TMP_PATH}/clu_not_accepted" "${TMP_PATH}/aln" \
+                    ${VERBOSITY}
             fi
         else
             # create file of cluster that do align based on given criteria
@@ -276,35 +273,16 @@ elif [ "$CLUSTER_MODULE" = "cluster1" ]; then
 
             if [ -n "$REMOVE_TMP" ]; then
                 # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_not_accepted" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_accepted" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_not_accepted_swap" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_wrong_assigned" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_seeds" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_seeds.merged" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_wrong_assigned_pref" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_wrong_assigned_pref_swaped" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_wrong_assigned_pref_swaped_aln" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/seq_wrong_assigned_pref_swaped_aln_ocol" ${VERBOSITY}
+                "$MMSEQS" rmdb "${TMP_PATH}/aln" "${TMP_PATH}/clu_not_accepted" "${TMP_PATH}/clu_accepted" \
+                    "${TMP_PATH}/clu_not_accepted_swap" "${TMP_PATH}/seq_wrong_assigned" "${TMP_PATH}/seq_seeds" \
+                    "${TMP_PATH}/seq_seeds.merged" "${TMP_PATH}/seq_wrong_assigned_pref" \
+                    "${TMP_PATH}/seq_wrong_assigned_pref_swaped" "${TMP_PATH}/seq_wrong_assigned_pref_swaped_aln" \
+                    "${TMP_PATH}/seq_wrong_assigned_pref_swaped_aln_ocol" ${VERBOSITY}
                 rm -f "${TMP_PATH}/missing.single.seqs"
                 rm -f "${TMP_PATH}/clu_accepted_plus_wrong.tsv"
                 # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/missing.single.seqs.db" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_accepted_plus_wrong" ${VERBOSITY}
-                # shellcheck disable=SC2086
-                "$MMSEQS" rmdb "${TMP_PATH}/clu_accepted_plus_wrong_plus_single" ${VERBOSITY}
+                "$MMSEQS" rmdb "${TMP_PATH}/missing.single.seqs.db" "${TMP_PATH}/clu_accepted_plus_wrong" \
+                    "${TMP_PATH}/clu_accepted_plus_wrong_plus_single" ${VERBOSITY}
             fi
         fi
     fi
@@ -313,11 +291,8 @@ fi
 
 if [ -n "$REMOVE_TMP" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/clu_redundancy" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/input_step_redundancy" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/input_step_redundancy_h" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/clu_redundancy" "${TMP_PATH}/input_step_redundancy" \
+        "${TMP_PATH}/input_step_redundancy_h" ${VERBOSITY}
     # inner linclust scratch dir and its merged align output
     rm -rf "${TMP_PATH}/linclust"
     if [ -f "${TMP_PATH}/clu_redundancy_aln.dbtype" ]; then
@@ -327,9 +302,7 @@ if [ -n "$REMOVE_TMP" ]; then
 
     if [ "$CLUSTER_MODULE" = "cluster2" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_rep" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/clu2_rep" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu2_rep" ${VERBOSITY}
         if [ -f "${TMP_PATH}/clu2_rep_aln.dbtype" ]; then
             # shellcheck disable=SC2086
             "$MMSEQS" rmdb "${TMP_PATH}/clu2_rep_aln" ${VERBOSITY}
@@ -339,20 +312,15 @@ if [ -n "$REMOVE_TMP" ]; then
         STEP=0
         while [ "$STEP" -lt "$STEPS" ]; do
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/pref_step$STEP" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/aln_step$STEP" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/clu_step$STEP" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/pref_step$STEP" "${TMP_PATH}/aln_step$STEP" "${TMP_PATH}/clu_step$STEP" \
+                ${VERBOSITY}
             STEP=$((STEP+1))
         done
 
         STEP=1
         while [ "$STEP" -lt "$STEPS" ]; do
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_step$STEP" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_step${STEP}_h" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/input_step$STEP" "${TMP_PATH}/input_step${STEP}_h" ${VERBOSITY}
             STEP=$((STEP+1))
         done
     fi

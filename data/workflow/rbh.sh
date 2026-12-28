@@ -82,14 +82,7 @@ if [ -n "$REMOVE_TMP" ]; then
     rm -rf "${TMP_PATH}/tempAB"
     rm -rf "${TMP_PATH}/tempBA"
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/resAB" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/resBA" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/resA_best_B" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/resB_best_A" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/res_best" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/resAB" "${TMP_PATH}/resBA" "${TMP_PATH}/resA_best_B" "${TMP_PATH}/resB_best_A" \
+        "${TMP_PATH}/res_best" ${VERBOSITY}
     rm -f "${TMP_PATH}/rbh.sh"
 fi

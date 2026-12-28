@@ -49,10 +49,6 @@ fi
 
 if [ -n "${REMOVE_TMP}" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/pref" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/pref_swapped" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_swapped" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/pref" "${TMP_PATH}/pref_swapped" "${TMP_PATH}/aln_swapped" ${VERBOSITY}
     rm -f "${TMP_PATH}/searchtargetprofile.sh"
 fi

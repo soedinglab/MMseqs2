@@ -67,18 +67,11 @@ if [ -n "${REMOVE_TMP}" ]; then
     "$MMSEQS" rmdb "${TMP_PATH}/result" ${VERBOSITY}
     if [ -z "${LEAVE_INPUT}" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/query" "${TMP_PATH}/query_h" ${VERBOSITY}
     fi
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/result_aln" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/result_aln_swapped" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/result_aln_swapped_sum" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/result_aln_swapped_sum_tax" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/result_aln" "${TMP_PATH}/result_aln_swapped" "${TMP_PATH}/result_aln_swapped_sum" \
+        "${TMP_PATH}/result_aln_swapped_sum_tax" ${VERBOSITY}
 
     rm -rf "${TMP_PATH}/taxonomy_tmp"
     rm -f "${TMP_PATH}/easytaxonomy.sh"

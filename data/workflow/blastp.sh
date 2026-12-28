@@ -112,7 +112,7 @@ while [ "$STEP" -lt "$STEPS" ]; do
                     || fail "Mergedbs died"
                 break
             fi
-            touch "$TMP_PATH/aln_${STEP}.hasmerged"
+            : > "$TMP_PATH/aln_${STEP}.hasmerged"
         fi
     fi
     if [ "$STEP" -gt 0 ]; then
@@ -147,11 +147,7 @@ if [ -n "$REMOVE_TMP" ]; then
     STEP=0
     while [ "$STEP" -lt "$STEPS" ]; do
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/aln_$STEP" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/input_$STEP" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" "${TMP_PATH}/aln_$STEP" "${TMP_PATH}/input_$STEP" ${VERBOSITY}
         rm -f "${TMP_PATH}/order_$STEP"
         STEP="$((STEP+1))"
     done

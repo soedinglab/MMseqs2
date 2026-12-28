@@ -93,16 +93,10 @@ fi
 
 if [ -n "$REMOVE_TMP" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/q_orfs_aa" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/t_orfs_aa" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/q_orfs_aa" "${TMP_PATH}/t_orfs_aa" "${TMP_PATH}/aln" ${VERBOSITY}
     if [ -n "${REFERENCE_FILTER}" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/q_orfs_aa_pref" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/q_orfs_aa_filter" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/q_orfs_aa_pref" "${TMP_PATH}/q_orfs_aa_filter" ${VERBOSITY}
         rm -f "${TMP_PATH}/q_orfs_aa_filter.list"
     fi
     rm -f "${TMP_PATH}/translated_search.sh"

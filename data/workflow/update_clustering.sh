@@ -231,32 +231,16 @@ if [ -n "$REMOVE_TMP" ]; then
 
     if [ -n "${RECOVER_DELETED}" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/NEWDB.withOld" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/NEWDB.withOld_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/NEWDB.withOld" "${TMP_PATH}/NEWDB.withOld_h" ${VERBOSITY}
     else
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/OLCLUST.withoutDeletedKeys" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/OLCLUST.withoutDeleted" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/OLCLUST.withoutDeletedKeys" "${TMP_PATH}/OLCLUST.withoutDeleted" ${VERBOSITY}
     fi
 
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/newSeqsHits.swapped" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/newClusters" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/newSeqsHits" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/toBeClusteredSeparately" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/NEWDB.newSeqs" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/newSeqsHits.swapped.all" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/OLDDB.repSeq" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/updatedClust" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/newSeqsHits.swapped" "${TMP_PATH}/newClusters" "${TMP_PATH}/newSeqsHits" \
+        "${TMP_PATH}/toBeClusteredSeparately" "${TMP_PATH}/NEWDB.newSeqs" "${TMP_PATH}/newSeqsHits.swapped.all" \
+        "${TMP_PATH}/OLDDB.repSeq" "${TMP_PATH}/updatedClust" ${VERBOSITY}
 
     rm -rf "${TMP_PATH}/search" "${TMP_PATH}/cluster"
     rm -f "${TMP_PATH}/update_clustering.sh"

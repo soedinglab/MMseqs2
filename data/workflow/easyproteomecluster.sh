@@ -237,17 +237,8 @@ if [ -n "${REMOVE_TMP}" ]; then
         "$MMSEQS" rmdb "${TMP_PATH}/${DB}" ${VERBOSITY_PAR}
     done
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/input" ${VERBOSITY_PAR}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/input_h" ${VERBOSITY_PAR}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/clu" ${VERBOSITY_PAR}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY_PAR}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_protein" ${VERBOSITY_PAR}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln_proteome" ${VERBOSITY_PAR}
+    "$MMSEQS" rmdb "${TMP_PATH}/input" "${TMP_PATH}/input_h" "${TMP_PATH}/clu" "${TMP_PATH}/aln" \
+        "${TMP_PATH}/aln_protein" "${TMP_PATH}/aln_proteome" ${VERBOSITY_PAR}
     rm -rf "${TMP_PATH}/clu_tmp" "${TMP_PATH}/search_reference_tmp" "${TMP_PATH}/search_candidate_tmp"
     rm -f "${TMP_PATH}/reference_proteins" "${TMP_PATH}/candidate_reference_proteins" "${TMP_PATH}/candidate_member_proteins" \
           "${TMP_PATH}/score_reference_pass.tsv" "${TMP_PATH}/aln_proteome.tsv"

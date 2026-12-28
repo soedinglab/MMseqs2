@@ -67,22 +67,16 @@ if [ -n "${REMOVE_TMP}" ]; then
     if [ -z "${LEAVE_INPUT}" ]; then
         if [ -f "${TMP_PATH}/target" ]; then
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/target" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/target_h" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/target" "${TMP_PATH}/target_h" ${VERBOSITY}
         fi
 
         if [ -f "${TMP_PATH}/target_pad" ]; then
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/target_pad" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/target_pad_h" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/target_pad" "${TMP_PATH}/target_pad_h" ${VERBOSITY}
         fi
         
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/query" "${TMP_PATH}/query_h" ${VERBOSITY}
     fi
     rm -rf "${TMP_PATH}/search_tmp"
     rm -f "${TMP_PATH}/easysearch.sh"

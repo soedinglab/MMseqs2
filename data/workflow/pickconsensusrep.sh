@@ -72,11 +72,7 @@ if [ -n "$REMOVE_TMP" ]; then
     rm -f "${TMP_PATH}/clu.tsv"
     rm -f "${TMP_PATH}/updated_clu.tsv"
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/msa" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/profile" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
+    "$MMSEQS" rmdb "${TMP_PATH}/msa" "${TMP_PATH}/profile" "${TMP_PATH}/aln" ${VERBOSITY}
 
     rm -rf "${TMP_PATH}/pickconsensusrep.sh"
 fi

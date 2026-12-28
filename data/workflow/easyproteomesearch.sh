@@ -64,13 +64,8 @@ fi
 if [ -n "${REMOVE_TMP}" ]; then
     if [ -z "${LEAVE_INPUT}" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query" ${VERBOSITY_PAR}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/query_h" ${VERBOSITY_PAR}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/target" ${VERBOSITY_PAR}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/target_h" ${VERBOSITY_PAR}
+        "$MMSEQS" rmdb "${TMP_PATH}/query" "${TMP_PATH}/query_h" "${TMP_PATH}/target" "${TMP_PATH}/target_h" \
+            ${VERBOSITY_PAR}
     fi
    
     # shellcheck disable=SC2086

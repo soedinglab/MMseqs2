@@ -77,7 +77,7 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
             $RUNNER $PREF "$QUERYDB" "$2" "$TMP_PATH/pref_tmp_$STEP" ${TMP} \
                 || fail "Prefilter died"
         fi
-        touch "$TMP_PATH/pref_tmp_${STEP}.done"
+        : > "$TMP_PATH/pref_tmp_${STEP}.done"
     fi
 
     if [ "$STEP" -ge 1 ]; then
@@ -88,7 +88,7 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
                 || fail "Substract died"
             "$MMSEQS" rmdb "$TMP_PATH/pref_tmp_$STEP"
         fi
-        touch "$TMP_PATH/pref_$STEP.done"
+        : > "$TMP_PATH/pref_$STEP.done"
     fi
 
 	# call alignment module
@@ -105,7 +105,7 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
             $RUNNER "$MMSEQS" "${ALIGN_MODULE}" "$QUERYDB" "$2" "$TMP_PATH/pref_$STEP" "$TMP_PATH/aln_tmp_$STEP" ${TMP} \
                 || fail "Alignment died"
         fi
-        touch "$TMP_PATH/aln_tmp_$STEP.done"
+        : > "$TMP_PATH/aln_tmp_$STEP.done"
     fi
 
     if [ "$STEP" -gt 0 ]; then
@@ -118,9 +118,8 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
                 "$MMSEQS" mergedbs "$QUERYDB" "$3" "$TMP_PATH/aln_$STEPONE" "$TMP_PATH/aln_tmp_$STEP" \
                     || fail "Alignment died"
             fi
-            "$MMSEQS" rmdb "$TMP_PATH/aln_$STEPONE"
-            "$MMSEQS" rmdb "$TMP_PATH/aln_tmp_$STEP"
-            touch "$TMP_PATH/aln_$STEP.done"
+            "$MMSEQS" rmdb "$TMP_PATH/aln_$STEPONE" "$TMP_PATH/aln_tmp_$STEP"
+            : > "$TMP_PATH/aln_$STEP.done"
         fi
     fi
 
@@ -146,13 +145,8 @@ if [ -n "$REMOVE_TMP" ]; then
         fi
         rm -f -- "$TMP_PATH/aln_tmp_$STEP.done" "$TMP_PATH/pref_tmp_${STEP}.done"
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/aln_$STEP" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/profile_$STEP" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/profile_${STEP}_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/pref_$STEP" "${TMP_PATH}/aln_$STEP" "${TMP_PATH}/profile_$STEP" \
+            "${TMP_PATH}/profile_${STEP}_h" ${VERBOSITY}
         STEP=$((STEP+1))
     done
     rm -f "$TMP_PATH/blastpgp.sh"

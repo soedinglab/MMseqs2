@@ -254,17 +254,8 @@ fi
 if [ -n "$REMOVE_TMP" ]; then
     if [ "$LINCLUST_MODULE" = "linclust2" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/clu" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/input_rep" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/input_rep_h" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_rep" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/clu_rep" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/pref" "${TMP_PATH}/clu" "${TMP_PATH}/input_rep" "${TMP_PATH}/input_rep_h" \
+            "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" ${VERBOSITY}
         # align intermediates (only present with --include-align-files)
         if [ -f "${TMP_PATH}/clu_aln.dbtype" ]; then
             # shellcheck disable=SC2086
@@ -276,29 +267,16 @@ if [ -n "$REMOVE_TMP" ]; then
         fi
         if [ -n "$CLUSTHASH" ]; then
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_clust" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_redundancy" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/clu_merged" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash" "${TMP_PATH}/input_clusthash_clust" \
+                "${TMP_PATH}/input_clusthash_redundancy" "${TMP_PATH}/clu_merged" ${VERBOSITY}
             rm -f "${TMP_PATH}/order_clusthash_redundancy"
         fi
         rm -f "${TMP_PATH}/linclust.sh"
     elif [ "$LINCLUST_MODULE" = "linclust1" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_filter1" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref_rescore1" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pre_clust" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/input_step_redundancy" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/input_step_redundancy_h" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/pref_filter1" "${TMP_PATH}/pref" "${TMP_PATH}/pref_rescore1" \
+            "${TMP_PATH}/pre_clust" "${TMP_PATH}/input_step_redundancy" "${TMP_PATH}/input_step_redundancy_h" \
+            ${VERBOSITY}
         rm -f "${TMP_PATH}/order_redundancy"
         # shellcheck disable=SC2086
         "$MMSEQS" rmdb "${TMP_PATH}/pref_filter2" ${VERBOSITY}
@@ -308,19 +286,12 @@ if [ -n "$REMOVE_TMP" ]; then
         fi
         if [ -n "$CLUSTHASH" ]; then
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_clust" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_redundancy" ${VERBOSITY}
-            # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/pre_clust_clusthash" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash" "${TMP_PATH}/input_clusthash_clust" \
+                "${TMP_PATH}/input_clusthash_redundancy" "${TMP_PATH}/pre_clust_clusthash" ${VERBOSITY}
             rm -f "${TMP_PATH}/order_clusthash_redundancy"
         fi
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/aln" ${VERBOSITY}
-        # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/clust" ${VERBOSITY}
+        "$MMSEQS" rmdb "${TMP_PATH}/aln" "${TMP_PATH}/clust" ${VERBOSITY}
         rm -f "${TMP_PATH}/linclust.sh"
     fi
 fi

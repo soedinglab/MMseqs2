@@ -4,8 +4,10 @@
 
 int rmdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
-    par.parseParameters(argc, argv, command, true, 0, 0);
-    DBReader<DBKeyType>::removeDb(par.db1);
+    par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
+    for (size_t i = 0; i < par.filenames.size(); i++) {
+        DBReader<DBKeyType>::removeDb(par.filenames[i]);
+    }
     return EXIT_SUCCESS;
 }
 

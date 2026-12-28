@@ -68,12 +68,6 @@ fi
 
 if [ -n "$REMOVE_TMP" ]; then
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "$4/q_orfs" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "$4/q_orfs_aa" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "$4/t_orfs" ${VERBOSITY}
-    # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "$4/t_orfs_aa" ${VERBOSITY}
+    "$MMSEQS" rmdb "$4/q_orfs" "$4/q_orfs_aa" "$4/t_orfs" "$4/t_orfs_aa" ${VERBOSITY}
 fi
 

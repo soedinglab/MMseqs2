@@ -60,7 +60,7 @@ while [ "${STEP}" -lt "${NUM_IT}" ]; do
             mv -f "${TMP_PATH}/pref_next_${STEP}" "${TMP_PATH}/pref_${STEP}"
             mv -f "${TMP_PATH}/pref_next_${STEP}.index" "${TMP_PATH}/pref_${STEP}.index"
             mv -f "${TMP_PATH}/pref_next_${STEP}.dbtype" "${TMP_PATH}/pref_${STEP}.dbtype"
-            touch "${TMP_PATH}/pref_${STEP}.hasnext"
+            : > "${TMP_PATH}/pref_${STEP}.hasnext"
         fi
     fi
 
@@ -83,7 +83,7 @@ while [ "${STEP}" -lt "${NUM_IT}" ]; do
         mv -f "${TMP_PATH}/aln_exp_${STEP}" "${TMP_PATH}/aln_${STEP}"
         mv -f "${TMP_PATH}/aln_exp_${STEP}.index" "${TMP_PATH}/aln_${STEP}.index"
         mv -f "${TMP_PATH}/aln_exp_${STEP}.dbtype" "${TMP_PATH}/aln_${STEP}.dbtype"
-        touch "${TMP_PATH}/aln_exp_${STEP}.hasexpand"
+        : > "${TMP_PATH}/aln_exp_${STEP}.hasexpand"
     fi
 
     if [ ${STEP} -gt 0 ]; then
@@ -94,7 +94,7 @@ while [ "${STEP}" -lt "${NUM_IT}" ]; do
             mv -f "${TMP_PATH}/aln_new" "${TMP_PATH}/aln_0"
             mv -f "${TMP_PATH}/aln_new.index" "${TMP_PATH}/aln_0.index"
             mv -f "${TMP_PATH}/aln_new.dbtype" "${TMP_PATH}/aln_0.dbtype"
-            touch "${TMP_PATH}/aln_${STEP}.hasmerge"
+            : > "${TMP_PATH}/aln_${STEP}.hasmerge"
         fi
     fi
 

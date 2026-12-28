@@ -44,11 +44,11 @@ if [ -n "${GPU}" ]; then
   if notExists "${OUT}.GPU_READY"; then
     "$MMSEQS" aliasdb "${OUT}_seq_h" "${OUT}_h" ${VERBOSITY}
     "$MMSEQS" makepaddedseqdb "${OUT}" "${OUT}_pad" ${THREADS}
-    "$MMSEQS" rmdb "${OUT}" ${VERBOSITY}
-    "$MMSEQS" rmdb "${OUT}_h" ${VERBOSITY}
+    # shellcheck disable=SC2086
+    "$MMSEQS" rmdb "${OUT}" "${OUT}_h" ${VERBOSITY}
     "$MMSEQS" mvdb "${OUT}_pad" "${OUT}" ${VERBOSITY}
     "$MMSEQS" mvdb "${OUT}_pad_h" "${OUT}_h" ${VERBOSITY}
-    touch "${OUT}.GPU_READY"
+    : > "${OUT}.GPU_READY"
   fi
 else
   if notExists "${OUT}_h.dbtype"; then
