@@ -143,6 +143,9 @@ int transitivealign(int argc, const char **argv, const Command &command) {
 //                            result.backtrace.push_back('M');
                         }else{
                             btTranslate.translateResult(swappedResult, results[entryIdx_j], result);
+                            if (result.backtrace.empty()) {
+                                continue;
+                            }
                             Matcher::updateResultByRescoringBacktrace(querySeq, targetSeq, fastMatrix.matrix, evaluer, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), result);
                         }
                         // checkCriteria and Util::canBeCovered always work together

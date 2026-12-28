@@ -418,6 +418,8 @@ void Matcher::updateResultByRescoringBacktrace(const char *querySeq, const char 
     result.alnLength = (maxBtEndPos - maxBtStartPos) + 1;
     result.seqId = static_cast<float>(maxIdAaCnt) / static_cast<float>(result.alnLength);
     result.backtrace = result.backtrace.substr(maxBtStartPos, result.alnLength);
+    result.qcov = SmithWaterman::computeCov(result.qStartPos, result.qEndPos, result.qLen);
+    result.dbcov = SmithWaterman::computeCov(result.dbStartPos, result.dbEndPos, result.dbLen);
 
 }
 

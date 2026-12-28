@@ -25,21 +25,26 @@
 #endif
 
 void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequence &tSeq, SubstitutionMatrix &subMat, float *compositionBias, int gapOpen, int gapExtend) {
-    size_t qPos = result.qStartPos;
-    size_t tPos = result.dbStartPos;
+    int maxScore = 0;
+    int maxBtStart = 0;
+    int maxBtEnd = -1;
+    int maxQStart = result.qStartPos;
+    int maxQEnd = result.qStartPos;
+    int maxTStart = result.dbStartPos;
+    int maxTEnd = result.dbStartPos;
+    int maxIdentities = 0;
+
+    int minBtPos = -1;
+    int minQPos = result.qStartPos - 1;
+    int minTPos = result.dbStartPos - 1;
+    int qPos = result.qStartPos;
+    int tPos = result.dbStartPos;
     int score = 0;
     char lastState = '\0';
     int identities = 0;
     const bool isQueryProf = Parameters::isEqualDbtype(qSeq.getSeqType(), Parameters::DBTYPE_HMM_PROFILE);
     const bool isTargetProf = Parameters::isEqualDbtype(tSeq.getSeqType(), Parameters::DBTYPE_HMM_PROFILE);
-//    for(int i = result.qStartPos; i < result.qEndPos; i++){
-//        printf("%c",subMat.num2aa[qSeq.sequence[i]]);
-//    }
-//    Debug(Debug::INFO) << "\n";
-//    for(int i = result.dbStartPos; i < result.dbEndPos; i++){
-//        printf("%c",subMat.num2aa[tSeq.sequence[i]]);
-//    }
-//    Debug(Debug::INFO) << "\n";
+
     for (size_t i = 0; i < result.backtrace.size(); ++i) {
         char state = result.backtrace[i];
         if (state == 'M') {
@@ -50,29 +55,52 @@ void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequenc
             } else {
                 score += subMat.subMatrix[qSeq.numSequence[qPos]][tSeq.numSequence[tPos]] + static_cast<short>((compositionBias[qPos] < 0.0) ? (compositionBias[qPos] - 0.5) : (compositionBias[qPos] + 0.5));
             }
-            identities += qSeq.numSequence[qPos] == tSeq.numSequence[tPos] ? 1 : 0;
-            qPos++;
-            tPos++;
+            identities += (qSeq.numSequence[qPos] == tSeq.numSequence[tPos]) ? 1 : 0;
         } else if (state == 'I') {
-            if (lastState == 'I') {
-                // TODO no std::max(0, gapExtend)?
-                score -= gapExtend;
-            } else {
-                score -= gapOpen;
-            }
-            qPos++;
+            score -= (lastState == 'I') ? gapExtend : gapOpen;
         } else if (state == 'D') {
-            if (lastState == 'D') {
-                score -= gapExtend;
-            } else {
-                score -= gapOpen;
-            }
-            tPos++;
+            score -= (lastState == 'D') ? gapExtend : gapOpen;
         }
-        lastState = state;
+        if (score <= 0) {
+            score = 0;
+            identities = 0;
+            minBtPos = static_cast<int>(i);
+            minQPos = (state == 'D') ? qPos - 1 : qPos;
+            minTPos = (state == 'I') ? tPos - 1 : tPos;
+            lastState = '\0';
+        } else {
+            if (score > maxScore) {
+                maxScore = score;
+                maxIdentities = identities;
+                maxBtStart = minBtPos + 1;
+                maxBtEnd = static_cast<int>(i);
+                maxQStart = minQPos + 1;
+                maxQEnd = qPos;
+                maxTStart = minTPos + 1;
+                maxTEnd = tPos;
+            }
+            lastState = state;
+        }
+        qPos += (state == 'M' || state == 'I') ? 1 : 0;
+        tPos += (state == 'M' || state == 'D') ? 1 : 0;
     }
-    result.score = score;
-    result.seqId = identities;
+    if (maxBtEnd >= maxBtStart) {
+        result.qStartPos = maxQStart;
+        result.qEndPos = maxQEnd;
+        result.dbStartPos = maxTStart;
+        result.dbEndPos = maxTEnd;
+        result.alnLength = static_cast<unsigned int>(maxBtEnd - maxBtStart + 1);
+        result.backtrace = result.backtrace.substr(maxBtStart, result.alnLength);
+        result.qcov = SmithWaterman::computeCov(result.qStartPos, result.qEndPos, result.qLen);
+        result.dbcov = SmithWaterman::computeCov(result.dbStartPos, result.dbEndPos, result.dbLen);
+    } else {
+        result.alnLength = 0;
+        result.backtrace.clear();
+        result.qcov = 0.0f;
+        result.dbcov = 0.0f;
+    }
+    result.score = maxScore;
+    result.seqId = maxIdentities;
 }
 
 int expandaln(int argc, const char **argv, const Command& command, bool returnAlnRes) {
@@ -337,51 +365,49 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                     }
 
                     DBKeyType cSeqKey = resultBc.dbKey;
-                    // A single target sequence can cover a query just a single time
-                    // If a target has the same domain several times, then we only consider one
+                    // A single target sequence can cover a query region just a single time
                     std::map<DBKeyType, IntervalArray *>::iterator it = interval.find(cSeqKey);
-                    if (it != interval.end()) {
-                        if (it->second->doesOverlap(resultAc.qStartPos, resultAc.qEndPos)) {
+                    if (it != interval.end() && it->second->doesOverlap(resultAc.qStartPos, resultAc.qEndPos)) {
+                        continue;
+                    }
+                    if (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+                        size_t cSeqId = cReader->getId(cSeqKey);
+                        if (cSeqId == DB_ENTRY_NOT_FOUND) {
+                            Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
+                            EXIT(EXIT_FAILURE);
+                        }
+                        cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
+                    }
+                    if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+                        rescoreResultByBacktrace(resultAc, aSeq, cSeq, subMat, compositionBias, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+                        if (resultAc.backtrace.empty() || resultAc.score < -6) {
                             continue;
                         }
+                        if (it != interval.end() && it->second->doesOverlap(resultAc.qStartPos, resultAc.qEndPos)) {
+                            continue;
+                        }
+                        resultAc.eval = evaluer->computeEvalue(resultAc.score, aSeq.L);
+                        resultAc.score = static_cast<int>(evaluer->computeBitScore(resultAc.score) + 0.5);
+                        resultAc.seqId = Util::computeSeqId(par.seqIdMode, resultAc.seqId, aSeq.L, cSeq.L, resultAc.backtrace.size());
                     } else {
-                        if (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
-                            size_t cSeqId = cReader->getId(cSeqKey);
-                            if (cSeqId == DB_ENTRY_NOT_FOUND) {
-                                Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
-                                EXIT(EXIT_FAILURE);
-                            }
-                            cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
+                        resultAc.eval = resultAb.eval;
+                        resultAc.score = resultAb.score;
+                        resultAc.seqId = resultAb.seqId;
+                    }
+                    float queryCov = SmithWaterman::computeCov(resultAc.qStartPos, resultAc.qEndPos, resultAc.qLen);
+                    float targetCov = SmithWaterman::computeCov(resultAc.dbStartPos, resultAc.dbEndPos, resultAc.dbLen);
+                    bool hasCov = Util::hasCoverage(par.covThr, par.covMode, queryCov, targetCov);
+                    bool hasSeqId = resultAc.seqId >= (par.seqIdThr - std::numeric_limits<float>::epsilon());
+                    bool hasEvalue = (resultAc.eval <= par.evalThr);
+                    bool hasAlnLen = (static_cast<int>(resultAc.alnLength) >= par.alnLenThr);
+                    if (hasCov && hasSeqId && hasEvalue && hasAlnLen) {
+                        if (returnAlnRes == false) {
+                            seqSet.emplace_back(cSeq.numSequence, cSeq.numSequence + cSeq.L);
                         }
-                        //rescoreResultByBacktrace(resultAc, aSeq, cSeq, subMat, compositionBias, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-                        //if(resultAc.score < -6){ // alignment too bad (fitted on regression benchmark EXPAND)
-                        //   continue;
-                        //}
-                        if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
-                            rescoreResultByBacktrace(resultAc, aSeq, cSeq, subMat, compositionBias, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-                            // alignment too bad (fitted on regression benchmark EXPAND)
-                            if (resultAc.score < -6) {
-                                continue;
-                            } 
-			                resultAc.eval = evaluer->computeEvalue(resultAc.score, aSeq.L);
-                            resultAc.score = static_cast<int>(evaluer->computeBitScore(resultAc.score)+0.5);
-                            resultAc.seqId = Util::computeSeqId(par.seqIdMode, resultAc.seqId, aSeq.L, cSeq.L, resultAc.backtrace.size());
+                        resultsAc.emplace_back(resultAc);
+                        if (it != interval.end()) {
+                            it->second->insert(resultAc.qStartPos, resultAc.qEndPos);
                         } else {
-                            resultAc.eval = resultAb.eval;
-                            resultAc.score = resultAb.score;
-                            resultAc.seqId = resultAb.seqId;
-                        }
-                        float queryCov = SmithWaterman::computeCov(resultAc.qStartPos, resultAc.qEndPos, resultAc.qLen);
-                        float targetCov = SmithWaterman::computeCov(resultAc.dbStartPos, resultAc.dbEndPos, resultAc.dbLen);
-                        bool hasCov = Util::hasCoverage(par.covThr, par.covMode, queryCov, targetCov);
-                        bool hasSeqId = resultAc.seqId >= (par.seqIdThr - std::numeric_limits<float>::epsilon());
-                        bool hasEvalue = (resultAc.eval <= par.evalThr);
-                        bool hasAlnLen = (static_cast<int>(resultAc.alnLength) >= par.alnLenThr);
-                        if(hasCov && hasSeqId && hasEvalue && hasAlnLen){
-                            if (returnAlnRes == false) {
-                                seqSet.emplace_back(cSeq.numSequence, cSeq.numSequence + cSeq.L);
-                            }
-                            resultsAc.emplace_back(resultAc);
                             IntervalArray* tmp;
                             if (intervalBuffer.size() == 0) {
                                 tmp = new IntervalArray();
