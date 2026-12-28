@@ -150,6 +150,10 @@ public:
             EvalueComputation * evaluer, bool aaBiasCorrection, float aaBiasCorrectionScale,
             int gapOpen, int gapExtend, float correlationScoreWeight,
             int zdrop);
+    Matcher(int querySeqType, int maxQueryLen, int maxTargetLen, BaseMatrix *m,
+            EvalueComputation * evaluer, bool aaBiasCorrection, float aaBiasCorrectionScale,
+            int gapOpen, int gapExtend, float correlationScoreWeight,
+            int zdrop);
 
     ~Matcher();
 

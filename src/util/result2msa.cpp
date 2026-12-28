@@ -70,7 +70,8 @@ int result2msa(int argc, const char **argv, const Command &command) {
         qDbr = tDbr;
         queryHeaderReader = targetHeaderReader;
     }
-    const unsigned int maxSequenceLength = std::max(tDbr->getMaxSeqLen(), qDbr->getMaxSeqLen());
+    const unsigned int qMaxSeqLen = qDbr->getMaxSeqLen();
+    const unsigned int msaMaxSeqLen = par.allowDeletion ? std::max(tDbr->getMaxSeqLen(), qMaxSeqLen) : qMaxSeqLen;
 
     DBConcat *seqConcat = NULL;
     DBReader<DBKeyType> *refReader = NULL;
@@ -124,8 +125,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
     DBWriter resultWriter(tmpOutput.first.c_str(), tmpOutput.second.c_str(), localThreads, mode, type);
     resultWriter.open();
 
-    // + 1 for query
-    size_t maxSetSize = resultReader.maxCount('\n') + 1;
+    const size_t initialSetSize = 1024;
 
     // adjust score of each match state by -0.2 to trim alignment
     SubstitutionMatrix subMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0f, -0.2f);
@@ -142,6 +142,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
     Debug(Debug::INFO) << "Target database size: " << tDbr->getSize() << " type: " << tDbr->getDbTypeName() << "\n";
 
     const bool isFiltering = par.filterMsa != 0;
+    const bool needCalculator = isCA3M && (par.formatAlignmentMode == Parameters::FORMAT_MSA_CA3M_CONSENSUS);
     Debug::Progress progress(dbSize - dbFrom);
 #pragma omp parallel num_threads(localThreads)
     {
@@ -150,26 +151,30 @@ int result2msa(int argc, const char **argv, const Command &command) {
         thread_idx = (unsigned int) omp_get_thread_num();
 #endif
 
-        Matcher matcher(qDbr->getDbtype(), maxSequenceLength, &subMat, &evalueComputation, par.compBiasCorrection,
-                        par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop);
-        MultipleAlignment aligner(maxSequenceLength, &subMat);
-        PSSMCalculator calculator(
-            &subMat, maxSequenceLength, maxSetSize, par.pcmode, par.pca, par.pcb
+        Matcher *matcher = NULL;
+        MultipleAlignment aligner(msaMaxSeqLen, &subMat);
+        PSSMCalculator *calculator = NULL;
+        if (needCalculator) {
+            calculator = new PSSMCalculator(
+                &subMat, msaMaxSeqLen, initialSetSize, par.pcmode, par.pca, par.pcb
 #ifdef GAP_POS_SCORING
-            , par.gapOpen.values.aminoacid()
-            , par.gapPseudoCount
+                , par.gapOpen.values.aminoacid()
+                , par.gapPseudoCount
 #endif
-        );
-        MsaFilter filter(maxSequenceLength, maxSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+            );
+        }
+        MsaFilter *filter = NULL;
+        if (isFiltering) {
+            filter = new MsaFilter(msaMaxSeqLen, initialSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+        }
         UniprotHeaderSummarizer summarizer;
-        Sequence centerSequence(qDbr->getMaxSeqLen(), qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
+        Sequence centerSequence(qMaxSeqLen, qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
         Sequence edgeSequence(tDbr->getMaxSeqLen(), tDbr->getDbtype(), &subMat, 0, false, false);
 
         // which sequences where kept after filtering
-        bool *kept = new bool[maxSetSize];
-        for (size_t i = 0; i < maxSetSize; ++i) {
-            kept[i] = 1;
-        }
+        size_t keptSize = initialSetSize;
+        bool *kept = new bool[keptSize];
+        memset(kept, 1, keptSize * sizeof(bool));
 
         char dbKey[255];
         const char *entry[255];
@@ -248,22 +253,34 @@ int result2msa(int argc, const char **argv, const Command &command) {
                     alnResults.emplace_back(Matcher::parseAlignmentRecord(data));
                 } else {
                     // Recompute if not all the backtraces are present
+                    if (matcher == NULL) {
+                        matcher = new Matcher(qDbr->getDbtype(), qMaxSeqLen, tDbr->getMaxSeqLen(), &subMat, &evalueComputation, par.compBiasCorrection,
+                                              par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop);
+                    }
                     if (isQueryInit == false) {
-                        matcher.initQuery(&centerSequence);
+                        matcher->initQuery(&centerSequence);
                         isQueryInit = true;
                     }
-                    alnResults.emplace_back(matcher.getSWResult(&edgeSequence, INT_MAX, false, 0, 0.0, FLT_MAX, Matcher::SCORE_COV_SEQID, 0, false));
+                    alnResults.emplace_back(matcher->getSWResult(&edgeSequence, INT_MAX, false, 0, 0.0, FLT_MAX, Matcher::SCORE_COV_SEQID, 0, false));
                 }
                 data = Util::skipLine(data);
             }
 
             MultipleAlignment::MSAResult res = aligner.computeMSA(&centerSequence, seqSet, alnResults, !par.allowDeletion);
+            if (res.setSize > keptSize) {
+                delete[] kept;
+                keptSize = res.setSize;
+                kept = new bool[keptSize];
+                if (!isFiltering) {
+                    memset(kept, 1, keptSize * sizeof(bool));
+                }
+            }
             //MultipleAlignment::print(res, &subMat);
 
             if (par.msaFormatMode == Parameters::FORMAT_MSA_FASTADB || par.msaFormatMode == Parameters::FORMAT_MSA_FASTADB_SUMMARY) {
                 if (isFiltering) {
-                    filter.filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
-                    filter.getKept(kept, res.setSize);
+                    filter->filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
+                    filter->getKept(kept, res.setSize);
                 }
                 if (par.msaFormatMode == Parameters::FORMAT_MSA_FASTADB_SUMMARY) {
                     // gather headers for summary
@@ -332,8 +349,8 @@ int result2msa(int argc, const char **argv, const Command &command) {
                 }
             } else if (par.msaFormatMode == Parameters::FORMAT_MSA_STOCKHOLM_FLAT) {
                 if (isFiltering) {
-                    filter.filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
-                    filter.getKept(kept, res.setSize);
+                    filter->filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
+                    filter->getKept(kept, res.setSize);
                 }
 
                 result.append("# STOCKHOLM 1.0\n");
@@ -389,8 +406,8 @@ int result2msa(int argc, const char **argv, const Command &command) {
                 result.append("//\n");
             } else if (par.msaFormatMode == Parameters::FORMAT_MSA_A3M || par.msaFormatMode == Parameters::FORMAT_MSA_A3M_ALN_INFO) {
                 if (isFiltering) {
-                    filter.filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
-                    filter.getKept(kept, res.setSize);
+                    filter->filter(res.setSize, res.centerLength, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable, (const char **) res.msaSequence, false);
+                    filter->getKept(kept, res.setSize);
                 }
 
                 size_t start = (par.skipQuery == true) ? 1 : 0;
@@ -473,7 +490,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
             } else if (isCA3M == true) {
                 size_t filteredSetSize = res.setSize;
                 if (isFiltering) {
-                    filteredSetSize = filter.filter(res, alnResults, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable);
+                    filteredSetSize = filter->filter(res, alnResults, static_cast<int>(par.covMSAThr * 100), qid_vec, par.qsc, static_cast<int>(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable);
                 }
                 if (par.formatAlignmentMode == Parameters::FORMAT_MSA_CA3M_CONSENSUS) {
                     for (size_t pos = 0; pos < res.centerLength; pos++) {
@@ -483,7 +500,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
                         }
                     }
 
-                    PSSMCalculator::Profile pssmRes = calculator.computePSSMFromMSA(
+                    PSSMCalculator::Profile pssmRes = calculator->computePSSMFromMSA(
                         filteredSetSize, res.centerLength, (const char **) res.msaSequence,
 #ifdef GAP_POS_SCORING
                         alnResults,
@@ -536,6 +553,9 @@ int result2msa(int argc, const char **argv, const Command &command) {
         }
 
         delete[] kept;
+        delete filter;
+        delete calculator;
+        delete matcher;
     }
     resultWriter.close(true);
     if (shouldWriteNullByte == false) {

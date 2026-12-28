@@ -50,15 +50,15 @@ MsaFilter::~MsaFilter() {
 
 void MsaFilter::increaseSetSize(int newSetSize) {
     if (newSetSize > maxSetSize) {
-        maxSetSize = newSetSize * 1.5;
-        in = (char*)realloc(in, maxSetSize * sizeof(char));
-        inkk = (char*)realloc(inkk, maxSetSize * sizeof(char));
-        seqid_prev = (int*)realloc(seqid_prev, maxSetSize * sizeof(int));
+        maxSetSize = std::max(newSetSize + 2, static_cast<int>(newSetSize * 1.5));
+        in = (char*)realloc(in, (maxSetSize + 1) * sizeof(char));
+        inkk = (char*)realloc(inkk, (maxSetSize + 1) * sizeof(char));
+        seqid_prev = (int*)realloc(seqid_prev, (maxSetSize + 1) * sizeof(int));
         first = (int*)realloc(first, maxSetSize * sizeof(int));
         last = (int*)realloc(last, maxSetSize * sizeof(int));
         nres = (int*)realloc(nres, maxSetSize * sizeof(int));
         ksort = (int*)realloc(ksort, maxSetSize * sizeof(int));
-        display = (char*)realloc(display, maxSetSize * sizeof(char));
+        display = (char*)realloc(display, (maxSetSize + 2) * sizeof(char));
         keep = (char*)realloc(keep, maxSetSize * sizeof(char));
         X = (const char **) realloc(X, maxSetSize * sizeof(char **));
         keep_local = (char **) realloc(keep_local, maxSetSize * sizeof(char **));

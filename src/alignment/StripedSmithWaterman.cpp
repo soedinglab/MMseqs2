@@ -676,13 +676,18 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 }
 
 SmithWaterman::SmithWaterman(size_t maxSequenceLength, int aaSize, bool aaBiasCorrection,
+                             float aaBiasCorrectionScale, SubstitutionMatrix * subMat)
+    : SmithWaterman(maxSequenceLength, maxSequenceLength, aaSize, aaBiasCorrection, aaBiasCorrectionScale, subMat) {
+}
+
+SmithWaterman::SmithWaterman(size_t maxQueryLength, size_t maxTargetLength, int aaSize, bool aaBiasCorrection,
                              float aaBiasCorrectionScale, SubstitutionMatrix * subMat) {
 	this->subMat = subMat;
 	this->aaSize = aaSize;
     this->aaBiasCorrectionScale = aaBiasCorrectionScale;
 	this->aaBiasCorrection = aaBiasCorrection;
-	queryCapacity = maxSequenceLength + 1;
-	targetCapacity = maxSequenceLength + 1;
+	queryCapacity = maxQueryLength + 1;
+	targetCapacity = maxTargetLength + 1;
 	blockQueryCapacity = 0;
 	blockTargetCapacity = 0;
 	queryAllocated = false;
@@ -738,8 +743,10 @@ void SmithWaterman::resizeTarget(size_t targetLen) {
 	}
 	if (targetAllocated) {
 		freeTarget();
+		targetCapacity = std::max(targetLen + 1, targetCapacity * 2);
+	} else {
+		targetCapacity = std::max(targetCapacity, targetLen + 1);
 	}
-	targetCapacity = std::max(targetCapacity, targetLen + 1);
 	allocTarget();
 	targetAllocated = true;
 }

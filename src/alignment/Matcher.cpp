@@ -12,13 +12,18 @@
 
 Matcher::Matcher(int querySeqType, int maxSeqLen, BaseMatrix *m, EvalueComputation * evaluer,
                  bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend, float correlationScoreWeight, int zdrop)
+    : Matcher(querySeqType, maxSeqLen, maxSeqLen, m, evaluer, aaBiasCorrection, aaBiasCorrectionScale, gapOpen, gapExtend, correlationScoreWeight, zdrop) {
+}
+
+Matcher::Matcher(int querySeqType, int maxQueryLen, int maxTargetLen, BaseMatrix *m, EvalueComputation * evaluer,
+                 bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend, float correlationScoreWeight, int zdrop)
                  : gapOpen(gapOpen), gapExtend(gapExtend), correlationScoreWeight(correlationScoreWeight), m(m), evaluer(evaluer), tinySubMat(NULL) {
     if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) {
-        nuclaligner = new BandedNucleotideAligner(m, maxSeqLen, gapOpen, gapExtend, zdrop);
+        nuclaligner = new BandedNucleotideAligner(m, std::max(maxQueryLen, maxTargetLen), gapOpen, gapExtend, zdrop);
         aligner = NULL;
     } else {
         nuclaligner = NULL;
-        aligner = new SmithWaterman(maxSeqLen, m->alphabetSize, aaBiasCorrection,
+        aligner = new SmithWaterman(maxQueryLen, maxTargetLen, m->alphabetSize, aaBiasCorrection,
                                     aaBiasCorrectionScale, (SubstitutionMatrix*) m);
         setSubstitutionMatrix(m);
     }

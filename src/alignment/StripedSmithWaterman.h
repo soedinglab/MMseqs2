@@ -85,6 +85,8 @@ public:
 
     SmithWaterman(size_t maxSequenceLength, int aaSize, bool aaBiasCorrection,
                   float aaBiasCorrectionScale, SubstitutionMatrix * subMat);
+    SmithWaterman(size_t maxQueryLength, size_t maxTargetLength, int aaSize, bool aaBiasCorrection,
+                  float aaBiasCorrectionScale, SubstitutionMatrix * subMat);
     ~SmithWaterman();
 
     // The dynamic programming matrix entries for the query and database sequences are stored sequentially (the order see the Farrar paper).

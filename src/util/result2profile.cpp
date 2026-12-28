@@ -94,7 +94,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     } else {
         qDbr = tDbr;
     }
-    const unsigned int maxSequenceLength = std::max(tDbr->getMaxSeqLen(), qDbr->getMaxSeqLen());
+    const unsigned int qMaxSeqLen = qDbr->getMaxSeqLen();
 
     // qDbr->readMmapedDataInMemory();
     // make sure to touch target after query, so if there is not enough memory for the query, at least the targets
@@ -119,8 +119,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     DBWriter resultWriter(tmpOutput.first.c_str(), tmpOutput.second.c_str(), localThreads, par.compressed, type);
     resultWriter.open();
 
-    // + 1 for query
-    size_t maxSetSize = resultReader.maxCount('\n') + 1;
+    const size_t initialSetSize = 1024;
 
     // adjust score of each match state by -0.2 to trim alignment
     SubstitutionMatrix subMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0f, -0.2f);
@@ -147,26 +146,36 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
         thread_idx = (unsigned int) omp_get_thread_num();
 #endif
 
-        Matcher matcher(qDbr->getDbtype(), maxSequenceLength, &subMat, &evalueComputation,
-                        par.compBiasCorrection, par.compBiasCorrectionScale,
-                        par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop);
-        Masker masker(subMat);
-        MultipleAlignment aligner(maxSequenceLength, &subMat);
-        PSSMCalculator calculator(
-            &subMat, maxSequenceLength, maxSetSize, par.pcmode, par.pca, par.pcb
+        Matcher *matcher = NULL;
+        Masker *masker = NULL;
+        if (!returnAlnRes && !writePlain && par.maskProfile) {
+            masker = new Masker(subMat);
+        }
+        MultipleAlignment aligner(qMaxSeqLen, &subMat);
+        PSSMCalculator *calculator = NULL;
+        if (!returnAlnRes) {
+            calculator = new PSSMCalculator(
+                &subMat, qMaxSeqLen, initialSetSize, par.pcmode, par.pca, par.pcb
 #ifdef GAP_POS_SCORING
-            , par.gapOpen.values.aminoacid()
-            , par.gapPseudoCount
+                , par.gapOpen.values.aminoacid()
+                , par.gapPseudoCount
 #endif
-        );
-        MsaFilter filter(maxSequenceLength, maxSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-        Sequence centerSequence(qDbr->getMaxSeqLen(), qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
+            );
+        }
+        MsaFilter *filter = NULL;
+        if (isFiltering) {
+            filter = new MsaFilter(qMaxSeqLen, initialSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+        }
+        Sequence centerSequence(qMaxSeqLen, qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
         Sequence edgeSequence(tDbr->getMaxSeqLen(), targetSeqType, &subMat, 0, false, false);
 
         char dbKey[255];
         const char *entry[255];
         char buffer[1024 + 32768*4];
-        float * pNullBuffer = new float[maxSequenceLength + 1];
+        float *pNullBuffer = NULL;
+        if (!returnAlnRes && !writePlain && par.compBiasCorrection) {
+            pNullBuffer = new float[qMaxSeqLen + 1];
+        }
 
         std::vector<Matcher::result_t> alnResults;
         alnResults.reserve(300);
@@ -175,7 +184,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
         seqSet.reserve(300);
 
         std::string result;
-        result.reserve((maxSequenceLength + 1) * Sequence::PROFILE_READIN_SIZE);
+        result.reserve(returnAlnRes ? 1024 : (qMaxSeqLen + 1) * Sequence::PROFILE_READIN_SIZE);
 
 #pragma omp for schedule(dynamic, 10)
         for (size_t id = dbFrom; id < (dbFrom + dbSize); id++) {
@@ -231,11 +240,16 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                         alnResults.emplace_back(Matcher::parseAlignmentRecord(data));
                     } else {
                         // Recompute if not all the backtraces are present
+                        if (matcher == NULL) {
+                            matcher = new Matcher(qDbr->getDbtype(), qMaxSeqLen, tDbr->getMaxSeqLen(), &subMat, &evalueComputation,
+                                                  par.compBiasCorrection, par.compBiasCorrectionScale,
+                                                  par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop);
+                        }
                         if (isQueryInit == false) {
-                            matcher.initQuery(&centerSequence);
+                            matcher->initQuery(&centerSequence);
                             isQueryInit = true;
                         }
-                        alnResults.emplace_back(matcher.getSWResult(&edgeSequence, INT_MAX, false, 0, 0.0, FLT_MAX, Matcher::SCORE_COV_SEQID, 0, false));
+                        alnResults.emplace_back(matcher->getSWResult(&edgeSequence, INT_MAX, false, 0, 0.0, FLT_MAX, Matcher::SCORE_COV_SEQID, 0, false));
                     }
                 }
                 data = Util::skipLine(data);
@@ -246,7 +260,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 
             // do not count query
             size_t filteredSetSize = (isFiltering == true)  ?
-                                     filter.filter(res, alnResults, (int)(par.covMSAThr * 100), qid_vec, par.qsc, (int)(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable)
+                                     filter->filter(res, alnResults, (int)(par.covMSAThr * 100), qid_vec, par.qsc, (int)(par.filterMaxSeqId * 100), par.Ndiff, par.filterMinEnable)
                                      :
                                      res.setSize;
              //MultipleAlignment::print(res, &subMat);
@@ -264,7 +278,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                     }
                 }
 
-                PSSMCalculator::Profile pssmRes = calculator.computePSSMFromMSA(filteredSetSize, res.centerLength,
+                PSSMCalculator::Profile pssmRes = calculator->computePSSMFromMSA(filteredSetSize, res.centerLength,
                                                                                 (const char **) res.msaSequence,
 #ifdef GAP_POS_SCORING
                                                                                 alnResults,
@@ -275,7 +289,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                     result.append("Query profile of sequence ");
                     result.append(SSTR(queryKey));
                     result.push_back('\n');
-                    calculator.profileToString(result, res.centerLength);
+                    calculator->profileToString(result, res.centerLength);
                 } else {                                                                
                     if (par.compBiasCorrection == true){
                         SubstitutionMatrix::calcGlobalAaBiasCorrection(&subMat, pssmRes.pssm, pNullBuffer,
@@ -283,7 +297,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                                                                     res.centerLength);
                     }
                     if (par.maskProfile == true) {
-                        masker.maskPssm(centerSequence, par.maskProb, pssmRes);
+                        masker->maskPssm(centerSequence, par.maskProb, pssmRes);
                     }
                     pssmRes.toBuffer(centerSequence, subMat, result);
                 } 
@@ -296,6 +310,10 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
             seqSet.clear();
         }
         delete[] pNullBuffer;
+        delete filter;
+        delete calculator;
+        delete masker;
+        delete matcher;
     }
     resultWriter.close(returnAlnRes == false || writePlain == true);
     if (writePlain) {
