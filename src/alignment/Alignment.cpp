@@ -296,8 +296,10 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
             std::string alnResultsOutString;
             alnResultsOutString.reserve(1024*1024);
             char buffer[1024 + 32768*4];
-            Sequence qSeq(maxSeqLen, querySeqType, m, 0, false, compBiasCorrection);
-            Sequence dbSeq(maxSeqLen, targetSeqType, m, 0, false, compBiasCorrection);
+            const size_t qMaxSeqLen = std::min<size_t>(maxSeqLen, wrappedScoring ? (size_t)qdbr->getMaxSeqLen() * 2 : (size_t)qdbr->getMaxSeqLen());
+            const size_t tMaxSeqLen = std::min<size_t>(maxSeqLen, (size_t)tdbr->getMaxSeqLen());
+            Sequence qSeq(qMaxSeqLen, querySeqType, m, 0, false, compBiasCorrection);
+            Sequence dbSeq(tMaxSeqLen, targetSeqType, m, 0, false, compBiasCorrection);
             const size_t maxMatcherSeqLen = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)
                                             ? maxSeqLen : std::max(tdbr->getMaxSeqLen(), qdbr->getMaxSeqLen());
 

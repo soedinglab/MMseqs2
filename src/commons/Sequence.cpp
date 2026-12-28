@@ -112,31 +112,33 @@ Sequence::Sequence(size_t maxLen, int seqType, const BaseMatrix *subMat, const u
     }
 
     // init memory for profile search
+    profile_matrix = NULL;
+    profile_score = NULL;
+    profile_index = NULL;
     if (Parameters::isEqualDbtype(seqType, Parameters::DBTYPE_HMM_PROFILE)) {
         // setup memory for profiles
         profile_row_size = (size_t) PROFILE_AA_SIZE / (VECSIZE_INT*4); //
         profile_row_size = (profile_row_size+1) * (VECSIZE_INT*4); // for SIMD memory alignment
-        profile_matrix = new ScoreMatrix*[PROFILE_AA_SIZE]; // init 20 matrix pointer (its more than enough for all kmer parameter)
-        for (size_t i = 0; i < kmerSize; i++) {
-            profile_matrix[i] = new ScoreMatrix(NULL, NULL, PROFILE_AA_SIZE, profile_row_size);
-        }
         this->pNullBuffer           = new float[maxLen + 1];
         this->neffM                 = new float[maxLen + 1];
 #ifdef GAP_POS_SCORING
         this->gDel                  = new uint8_t[maxLen + 1];
         this->gIns                  = new uint8_t[maxLen + 1];
 #endif
-        this->profile_score         = (short *)        mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(short));
-        this->profile_index         = (unsigned int *) mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(int));
         this->profile_for_alignment = (int8_t *)       mem_align(ALIGN_INT, (maxLen + 1) * subMat->alphabetSize * sizeof(int8_t));
-        // init profile
         memset(this->profile_for_alignment, 0, (maxLen + 1) * subMat->alphabetSize * sizeof(int8_t));
-        for (size_t i = 0; i < (maxLen + 1) * profile_row_size; ++i){
-            profile_score[i] = -SHRT_MAX;
-            profile_index[i] = UINT_MAX;
+        if (kmerSize > 0) {
+            profile_matrix = new ScoreMatrix*[PROFILE_AA_SIZE]; // init 20 matrix pointer (its more than enough for all kmer parameter)
+            for (size_t i = 0; i < kmerSize; i++) {
+                profile_matrix[i] = new ScoreMatrix(NULL, NULL, PROFILE_AA_SIZE, profile_row_size);
+            }
+            this->profile_score         = (short *)        mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(short));
+            this->profile_index         = (unsigned int *) mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(int));
+            for (size_t i = 0; i < (maxLen + 1) * profile_row_size; ++i){
+                profile_score[i] = -SHRT_MAX;
+                profile_index[i] = UINT_MAX;
+            }
         }
-    } else {
-        profile_matrix = NULL;
     }
     currItPos = -1;
 }
@@ -285,7 +287,7 @@ void Sequence::mapSequence(size_t id, DBKeyType dbKey, std::pair<const unsigned 
     if (Parameters::isEqualDbtype(this->seqType, Parameters::DBTYPE_AMINO_ACIDS)
         || Parameters::isEqualDbtype( this->seqType,Parameters::DBTYPE_NUCLEOTIDES)){
         this->L = data.second;
-        if(this->L >= static_cast<int>(maxLen)){
+        if(this->L > static_cast<int>(maxLen)){
             numSequence = static_cast<unsigned char *>(realloc(numSequence, this->L+1));
             if (numSequenceAux != NULL) {
                 numSequenceAux = static_cast<unsigned char *>(realloc(numSequenceAux, this->L+1));
@@ -323,8 +325,10 @@ void Sequence::mapProfile(const char * profileData, unsigned int seqLen){
     {
         size_t l = 0;
         while (l < maxLen  && l < seqLen){
-            for (size_t aa_idx = 0; aa_idx < PROFILE_AA_SIZE; aa_idx++) {
-                profile_score[l * profile_row_size + aa_idx] = static_cast<short>(data[currPos + aa_idx]);
+            if (profile_score != NULL) {
+                for (size_t aa_idx = 0; aa_idx < PROFILE_AA_SIZE; aa_idx++) {
+                    profile_score[l * profile_row_size + aa_idx] = static_cast<short>(data[currPos + aa_idx]);
+                }
             }
 
             unsigned char queryLetter = data[currPos + PROFILE_AA_SIZE];
@@ -346,10 +350,11 @@ void Sequence::mapProfile(const char * profileData, unsigned int seqLen){
         }
     }
 
-    // create alignment profile
+    // create alignment profile directly from raw profile data
     for (int i = 0; i < this->L; i++){
+        const char *col = data + static_cast<size_t>(i) * PROFILE_READIN_SIZE;
         for (size_t aa_num = 0; aa_num < PROFILE_AA_SIZE; aa_num++) {
-            profile_for_alignment[aa_num * this-> L + i] = profile_score[i * profile_row_size + aa_num] / 4;
+            profile_for_alignment[aa_num * this-> L + i] = static_cast<short>(col[aa_num]) / 4;
         }
     }
     // set the X value to 0
@@ -394,7 +399,7 @@ bool Sequence::kmerWindowContainsX() const {
 }
 
 void Sequence::mapSequence(const char * sequence, unsigned int dataLen){
-    if(dataLen >= maxLen){
+    if(dataLen > maxLen){
         numSequence = static_cast<unsigned char*>(realloc(numSequence, dataLen+1));
         if (numSequenceAux != NULL) {
             numSequenceAux = static_cast<unsigned char*>(realloc(numSequenceAux, dataLen+1));
@@ -446,6 +451,9 @@ void Sequence::printPSSM(){
 }
 
 void Sequence::printProfile() const {
+    if (profile_score == NULL || profile_index == NULL) {
+        return;
+    }
     printf("Query profile of sequence %llu\n", static_cast<unsigned long long>(dbKey));
     printf("Pos ");
     for (size_t aa = 0; aa < PROFILE_AA_SIZE; aa++) {
@@ -465,7 +473,15 @@ else
 }
 
 void Sequence::reverse() {
+    std::reverse(numSequence, numSequence + this->L); // reverse sequence
     if(Parameters::isEqualDbtype(seqType, Parameters::DBTYPE_HMM_PROFILE)){
+        for (size_t i = 0; i < PROFILE_AA_SIZE; i++) {
+            int8_t *startToRead = &profile_for_alignment[i * L];
+            std::reverse(startToRead, startToRead + L);
+        }
+        if (profile_score == NULL || profile_index == NULL) {
+            return;
+        }
         short        tmpScore[PROFILE_AA_SIZE*4];
         unsigned int tmpIndex[PROFILE_AA_SIZE*4];
 
@@ -482,12 +498,7 @@ void Sequence::reverse() {
             i_curr += profile_row_size;
             j_curr -= profile_row_size;
         }
-        for (size_t i = 0; i < PROFILE_AA_SIZE; i++) {
-            int8_t *startToRead = &profile_for_alignment[i * L];
-            std::reverse(startToRead, startToRead + L);
-        }
     }
-    std::reverse(numSequence, numSequence + this->L); // reverse sequence
 }
 
 void Sequence::print() {

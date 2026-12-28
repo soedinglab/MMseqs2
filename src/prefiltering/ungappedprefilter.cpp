@@ -75,7 +75,8 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     QueryMatcherTaxonomyHook *taxonomyHook){
     Debug::Progress progress(qdbr->getSize());
     const int querySeqType = qdbr->getDbtype();
-    Sequence qSeq(par.maxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
+    const size_t qMaxSeqLen = std::min<size_t>(par.maxSeqLen, qdbr->getMaxSeqLen());
+    Sequence qSeq(qMaxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
 
 #ifdef HAVE_METAL
     if (par.prefMode == Parameters::PREF_MODE_UNGAPPED_AND_GAPPED) {
@@ -126,7 +127,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
     std::vector<hit_t> shortResults;
     std::vector<Matcher::result_t> resultsAln;
 
-    size_t profileBufferLength = par.maxSeqLen;
+    size_t profileBufferLength = qMaxSeqLen + 1;
     int8_t* profile = NULL;
     if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE) == false) {
         profile = (int8_t*)malloc(subMat->alphabetSize * profileBufferLength * sizeof(int8_t));
@@ -136,7 +137,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
     resultBuffer.reserve(262144);
     char buffer[1024+32768];
 
-    size_t compBufferSize = (par.maxSeqLen + 1) * sizeof(float);
+    size_t compBufferSize = (qMaxSeqLen + 1) * sizeof(float);
     float *compositionBias = NULL;
     if (par.compBiasCorrection == true) {
         compositionBias = (float*)malloc(compBufferSize);
@@ -534,8 +535,8 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
 #endif
         char buffer[1024+32768];
         std::vector<hit_t> threadShortResults;
-        Sequence qSeq(par.maxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
-        Sequence tSeq(par.maxSeqLen, targetSeqType, subMat, 0, false, par.compBiasCorrection);
+        Sequence qSeq(std::min<size_t>(par.maxSeqLen, qdbr->getMaxSeqLen()), querySeqType, subMat, 0, false, par.compBiasCorrection);
+        Sequence tSeq(std::min<size_t>(par.maxSeqLen, tdbr->getMaxSeqLen()), targetSeqType, subMat, 0, false, par.compBiasCorrection);
         Sequence *seqAux = (qAuxProfileDbr != NULL)
             ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
             : NULL;

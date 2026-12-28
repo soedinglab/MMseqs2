@@ -168,7 +168,8 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
 
-        Sequence aSeq(par.maxSeqLen, aSeqDbType, &subMat, 0, false, par.compBiasCorrection);
+        const size_t aMaxSeqLen = std::min<size_t>(par.maxSeqLen, aReader.getMaxSeqLen());
+        Sequence aSeq(aMaxSeqLen, aSeqDbType, &subMat, 0, false, par.compBiasCorrection);
         Sequence cSeq(par.maxSeqLen, cSeqDbType, &subMat, 0, false, false);
         Sequence* bSeq = NULL;
         if (filterBc) {

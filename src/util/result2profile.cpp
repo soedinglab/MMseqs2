@@ -160,8 +160,8 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 #endif
         );
         MsaFilter filter(maxSequenceLength, maxSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-        Sequence centerSequence(maxSequenceLength, qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
-        Sequence edgeSequence(maxSequenceLength, targetSeqType, &subMat, 0, false, false);
+        Sequence centerSequence(qDbr->getMaxSeqLen(), qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
+        Sequence edgeSequence(tDbr->getMaxSeqLen(), targetSeqType, &subMat, 0, false, false);
 
         char dbKey[255];
         const char *entry[255];
