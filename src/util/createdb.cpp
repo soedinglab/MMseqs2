@@ -408,10 +408,14 @@ int createdb(int argc, const char **argv, const Command& command) {
     BaseMatrix * subMat = NULL;
     if (par.dbType == 2) {
         dbType = Parameters::DBTYPE_NUCLEOTIDES;
-        subMat = new NucleotideMatrix(par.scoringMatrixFile.values.nucleotide().c_str(), 2.0, -0.0f);
+        if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_GPU) {
+            subMat = new NucleotideMatrix(par.scoringMatrixFile.values.nucleotide().c_str(), 2.0, -0.0f);
+        }
     } else if(par.dbType == 1) {
         dbType = Parameters::DBTYPE_AMINO_ACIDS;
-        subMat = new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, -0.0f);
+        if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_GPU) {
+            subMat = new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, -0.0f);
+        }
     }
 
     std::string indexFile = dataFile + ".index";
@@ -491,7 +495,10 @@ int createdb(int argc, const char **argv, const Command& command) {
     Masker ** masker = new Masker * [par.threads];
     masker[0] = NULL;
     const size_t BATCH_SIZE = par.threads * 10000;
-    std::vector<std::pair<std::vector<char>, std::string>> batchEntries(BATCH_SIZE);
+    std::vector<std::pair<std::vector<char>, std::string>> batchEntries;
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_GPU) {
+        batchEntries.resize(BATCH_SIZE);
+    }
     size_t batchPos = 0;
     for (size_t fileIdx = 0; fileIdx < fileCount; fileIdx++) {
         size_t numEntriesInCurrFile = 0;
