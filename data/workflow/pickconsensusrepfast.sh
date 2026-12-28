@@ -51,7 +51,7 @@ fi
 
 # 4. Rewrite the clustering with the new representatives.
 awk 'FNR == NR{ f[$1] = $2; next }
-     $1 != prev { print f[$1] "\t" f[$1]; prev = $1; }
+     FNR == 1 || $1 != prev { print f[$1] "\t" f[$1]; prev = $1; }
      $1 in f && $2 != f[$1]{ print f[$1] "\t" $2 }' \
      "${TMP_PATH}/rep_mapping.txt" "${TMP_PATH}/clu.tsv" > "${TMP_PATH}/updated_clu.tsv"
 

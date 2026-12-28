@@ -80,7 +80,7 @@
 			if (ks->end == 0) { ks->is_eof = 1; return -1;}	\
 			if (ks->end == -1) { ks->is_eof = 1; return -3;}\
 		}													\
-		return (int)ks->buf[ks->begin++];					\
+		return (unsigned char)ks->buf[ks->begin++];			\
 	}
 
 #ifndef KSTRING_T

@@ -320,11 +320,11 @@ template <typename T> void DBReader<T>::close(){
 
     if (id2local != NULL) {
         delete[] id2local;
-        decrementMemory(size*sizeof(unsigned int));
+        decrementMemory(size*sizeof(DBLocalId));
     }
     if (local2id != NULL) {
         delete[] local2id;
-        decrementMemory(size*sizeof(unsigned int));
+        decrementMemory(size*sizeof(DBLocalId));
     }
 
     if(compressedBuffers){

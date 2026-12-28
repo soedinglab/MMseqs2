@@ -127,13 +127,13 @@ pub unsafe extern fn block_set_all_rev_aaprofile(profile: *mut AAProfile, order:
 }
 
 #[no_mangle]
-pub unsafe fn aaprofile_pos_aa(profile: *mut AAProfile) -> *mut i8 {
+pub unsafe extern fn aaprofile_pos_aa(profile: *mut AAProfile) -> *mut i8 {
     let profile = &mut *profile;
     profile.pos_aa_mut_ptr()
 }
 
 #[no_mangle]
-pub unsafe fn aaprofile_aa_pos(profile: &mut AAProfile) -> *mut i16 {
+pub unsafe extern fn aaprofile_aa_pos(profile: *mut AAProfile) -> *mut i16 {
     let profile = &mut *profile;
     profile.aa_pos_mut_ptr()
 }
