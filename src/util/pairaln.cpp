@@ -179,7 +179,7 @@ size_t findNearestPartner(const Matcher::result_t& query, const std::vector<Matc
 }
 
 static bool compareByTaxId(const Matcher::result_t &first, const Matcher::result_t &second) {
-    return (first.dbOrfStartPos < second.dbOrfStartPos);
+    return (static_cast<unsigned int>(first.dbOrfStartPos) < static_cast<unsigned int>(second.dbOrfStartPos));
 }
 
 static bool compareByTaxIdAndUniProtNum(const Matcher::result_t &first, const Matcher::result_t &second) {
@@ -240,11 +240,15 @@ int pairaln(int argc, const char **argv, const Command& command) {
 #ifdef OPENMP
         thread_idx = (unsigned int) omp_get_thread_num();
 #endif
-        std::vector<Matcher::result_t> result;
+        std::vector<Matcher::result_t> scratchResult;
+        std::vector<std::vector<Matcher::result_t>> chainResults;
         std::vector<Matcher::result_t> compatible;
 //        std::vector<Matcher::result_t> bestCompatible;
 
-        result.reserve(100000);
+        const bool keepChainResults = (par.pairfilter != Parameters::PAIRALN_FILTER_PROXIMITY);
+        if (!keepChainResults) {
+            scratchResult.reserve(100000);
+        }
         std::unordered_map<unsigned int, size_t> findPair;
         std::vector<unsigned int> taxonToPair;
         std::string output;
@@ -261,8 +265,13 @@ int pairaln(int argc, const char **argv, const Command& command) {
             taxonToPair.clear();
             progress.updateProgress();
 
-            // find intersection between all proteins
+            if (keepChainResults) {
+                chainResults.resize(fileToKeys[fileNumber].size());
+            }
+
+            // find intersection between all proteins; in non-proximity mode populate chainResults[i] in place for reuse below
             for (size_t i = 0; i < fileToKeys[fileNumber].size(); i++) {
+                std::vector<Matcher::result_t> &result = keepChainResults ? chainResults[i] : scratchResult;
                 result.clear();
                 DBKeyType key = fileToKeys[fileNumber][i];
                 size_t id = alnDbr.getId(key);
@@ -409,50 +418,20 @@ int pairaln(int argc, const char **argv, const Command& command) {
                 }
             } else {
                 for (size_t i = 0; i < fileToKeys[fileNumber].size(); i++) {
-                    result.clear();
+                    const std::vector<Matcher::result_t> &result = chainResults[i];
                     output.clear();
                     DBKeyType key = fileToKeys[fileNumber][i];
-                    size_t id = alnDbr.getId(key);
-                    if (id == DB_ENTRY_NOT_FOUND) {
-                        Debug(Debug::ERROR) << "Missing alignment result for query key " << key << ".\n";
-                        EXIT(EXIT_FAILURE);
-                    }
-                    Matcher::readAlignmentResults(result, alnDbr.getData(id, thread_idx), true);
-                    // find pairs
-                    for (size_t resIdx = 0; resIdx < result.size(); ++resIdx) {
-                        unsigned int taxon = mapping->lookup(result[resIdx].dbKey);
-                        // we don't want to introduce a new field, reuse existing unused field here
-                        result[resIdx].dbOrfStartPos = taxon;
-                    }
 
-                    // stable sort is required to assure that best hit is first per taxon
-                    std::stable_sort(result.begin(), result.end(), compareByTaxId);
-                    // find hit in proximity based on uniProtNumber within a taxon and sort by compareByTaxId + closest pairs first.
-
-
-                    unsigned int prevTaxon = UINT_MAX;
-                    size_t resIdxStart = 0;
-                    for (size_t taxonInList: taxonToPair) {
-                        bool taxonFound = false;
-                        for (size_t resIdx = resIdxStart; resIdx < result.size(); ++resIdx) {
-                            unsigned int taxon = result[resIdx].dbOrfStartPos;
-                            // check if this taxon has enough information to pair
-                            if (taxonInList != taxon) {
-                                continue;
-                            }
-                            bool bestTaxonHit = (taxon != prevTaxon);
-                            taxonFound = true;
-                            if (bestTaxonHit) {
-                                size_t len = Matcher::resultToBuffer(buffer, result[resIdx], hasBacktrace, false,
-                                                                     false);
-                                output.append(buffer, len);
-                                resIdxStart = resIdx + 1;
-                                break;
-                            }
-                            prevTaxon = taxon;
+                    size_t resIdx = 0;
+                    for (unsigned int taxonInList : taxonToPair) {
+                        while (resIdx < result.size() && static_cast<unsigned int>(result[resIdx].dbOrfStartPos) < taxonInList) {
+                            ++resIdx;
                         }
-                        if (taxonFound == false &&
-                            par.pairdummymode == Parameters::PAIRALN_DUMMY_MODE_ON) { // par.addDummyPairedAlignment
+                        if (resIdx < result.size() && static_cast<unsigned int>(result[resIdx].dbOrfStartPos) == taxonInList) {
+                            size_t len = Matcher::resultToBuffer(buffer, result[resIdx], hasBacktrace, false, false);
+                            output.append(buffer, len);
+                            ++resIdx;
+                        } else if (par.pairdummymode == Parameters::PAIRALN_DUMMY_MODE_ON) {
                             // write an Matcher::result_t with UINT_MAX as dbKey
                             size_t len = Matcher::resultToBuffer(buffer, emptyResult, hasBacktrace, false, false);
                             output.append(buffer, len);
