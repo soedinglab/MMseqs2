@@ -345,6 +345,7 @@ typedef __m512i simd_int;
 #define simdi16_adds(x,y)   _mm512_adds_epi16(x,y)
 #define simdui8_adds(x,y)   _mm512_adds_epu8(x,y)
 #define simdi8_adds(x,y)    _mm512_adds_epi8(x,y)
+#define simdi8_subs(x,y)    _mm512_subs_epi8(x,y)
 #define simdi32_sub(x,y)    _mm512_sub_epi32(x,y)
 #define simdi16_sub(x,y)    _mm512_sub_epi16(x,y)
 #define simdui8_subs(x,y)   _mm512_subs_epu8(x,y)
@@ -400,6 +401,7 @@ typedef uint64_t            movemask_max_t;
 #define simdi16_extract(x,y) NOT_YET_IMP()         // no 16 bit version available
 #define simdi16_slli(x,y)	_mm512_slli_epi16(x,y) // shift integers in a left by y
 #define simdi16_srli(x,y)	_mm512_srli_epi16(x,y) // shift integers in a right by y
+#define simdi16_srai(x,y)	_mm512_srai_epi16(x,y)
 #define simdi32_slli(x,y)	_mm512_slli_epi32(x,y) // shift integers in a left by y
 #define simdi32_srli(x,y)	_mm512_srli_epi32(x,y) // shift integers in a right by y
 #define simdi32_srai(x,y)	_mm512_srai_epi32(x,y)
@@ -589,6 +591,7 @@ typedef __m256i simd_int;
 #define simdi16_sub(x,y)    _mm256_sub_epi16(x,y)
 #define simdui8_adds(x,y)   _mm256_adds_epu8(x,y)
 #define simdi8_adds(x,y)    _mm256_adds_epi8(x,y)
+#define simdi8_subs(x,y)    _mm256_subs_epi8(x,y)
 #define simdi32_sub(x,y)    _mm256_sub_epi32(x,y)
 #define simdui32_subs(x,y)  _mm256_max_epi32(_mm256_sub_epi32(x,y), _mm256_setzero_si256())
 #define simdui16_subs(x,y)  _mm256_subs_epu16(x,y)
@@ -647,6 +650,7 @@ typedef uint32_t            movemask_max_t;
 #define simdi16_pack(x,y)   _mm256_packs_epi16(x,y)
 #define simdi16_slli(x,y)	_mm256_slli_epi16(x,y) // shift integers in a left by y
 #define simdi16_srli(x,y)	_mm256_srli_epi16(x,y) // shift integers in a right by y
+#define simdi16_srai(x,y)	_mm256_srai_epi16(x,y)
 #define simdi32_slli(x,y)   _mm256_slli_epi32(x,y) // shift integers in a left by y
 #define simdi32_srli(x,y)   _mm256_srli_epi32(x,y) // shift integers in a right by y
 #define simdi32_srai(x,y)   _mm256_srai_epi32(x,y)
@@ -895,6 +899,7 @@ typedef __m128i simd_int;
 #define simdi16_adds(x,y)   _mm_adds_epi16(x,y)
 #define simdui8_adds(x,y)   _mm_adds_epu8(x,y)
 #define simdi8_adds(x,y)    _mm_adds_epi8(x,y)
+#define simdi8_subs(x,y)    _mm_subs_epi8(x,y)
 #define simdi32_sub(x,y)    _mm_sub_epi32(x,y)
 #define simdui32_subs(x,y)  _mm_max_epi32(_mm_sub_epi32(x,y), _mm_setzero_si128())
 #define simdui16_subs(x,y)  _mm_subs_epu16(x,y)
@@ -951,6 +956,7 @@ typedef uint32_t            movemask_max_t;
 #define simdi16_pack(x,y)   _mm_packs_epi16(x,y)
 #define simdi16_slli(x,y)	_mm_slli_epi16(x,y) // shift integers in a left by y
 #define simdi16_srli(x,y)	_mm_srli_epi16(x,y) // shift integers in a right by y
+#define simdi16_srai(x,y)	_mm_srai_epi16(x,y)
 #define simdi32_slli(x,y)	_mm_slli_epi32(x,y) // shift integers in a left by y
 #define simdi32_srli(x,y)	_mm_srli_epi32(x,y) // shift integers in a right by y
 #define simdi32_srai(x,y)   _mm_srai_epi32(x,y)

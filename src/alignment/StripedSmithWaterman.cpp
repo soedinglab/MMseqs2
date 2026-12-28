@@ -68,6 +68,9 @@ struct s_profile {
 	// int32_t sequence_type;
 	int32_t alphabetSize;
 	uint8_t bias;
+	bool hasProfileByte;
+	bool hasProfileWord;
+	bool hasProfileInt;
 	short ** profile_word_linear;
 };
 
@@ -117,7 +120,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 	const int SIMD_SIZE = VECSIZE_INT * 4;
 	int32_t segLen = (query_length + SIMD_SIZE-1) / SIMD_SIZE; /* number of segment */
 	/* array to record the largest score of each reference position */
-	memset(maxColumn, 0, db_length * sizeof(uint8_t));
+	if (ref_dir == 0) {
+		memset(maxColumn, 0, db_length * sizeof(uint8_t));
+	}
 
 	/* Define 16 byte 0 vector. */
 	simd_int vZero = simdi32_set(0);
@@ -137,6 +142,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi8_set(gap_extend);
+
+	/* F from H before F decays by the smaller gap penalty */
+	simd_int vGapF = simdi8_set(std::min(gap_open, gap_extend));
 
 	/* 16 byte bias vector */
 	simd_int vBias = simdi8_set(bias);
@@ -181,6 +189,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			/* Get max from vH, vE and vF. */
 			e = simdi_load(pvE + j);
 			vH = simdui8_max(vH, e);
+			const simd_int vHBeforeF = vH;
 			vH = simdui8_max(vH, vF);
 			vMaxColumn = simdui8_max(vMaxColumn, vH);
 
@@ -194,8 +203,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			simdi_store(pvE + j, e);
 
 			/* Update vF value. */
-			vF = simdui8_subs(vF, vGapE);
-			vF = simdui8_max(vF, vH);
+			vF = simdui8_max(simdui8_subs(vF, vGapF), simdui8_subs(vHBeforeF, vGapO));
 			/* Load the next vH. */
 			vH = simdi_load(pvHLoad + j);
 		}
@@ -215,7 +223,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 			vMaxColumn = simdui8_max(vMaxColumn, vH);
 			simdi_store (pvHStore + j, vH);
 
-			vF = simdui8_subs (vF, vGapE);
+			vF = simdui8_subs (vF, vGapF);
 			j++;
 			if (j >= segLen)
 			{
@@ -252,9 +260,12 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 		//fprintf(stderr, "\n");
 
 		/* Record the max score of current column. */
-		maxColumn[i] = simdi8_hmax(vMaxColumn);
-		//		fprintf(stderr, "maxColumn[%d]: %d\n", i, maxColumn[i]);
-		if (maxColumn[i] == terminate) break;
+		if (ref_dir == 0) {
+			maxColumn[i] = simdi8_hmax(vMaxColumn);
+			if (maxColumn[i] == terminate) break;
+		} else if (max == terminate) {
+			break;
+		}
 	}
 
 	/* Trace the alignment ending position on read. */
@@ -279,18 +290,20 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 	best1.ref = 0;
 	best1.read = 0;
 
-	edge = (end_db - maskLen) > 0 ? (end_db - maskLen) : 0;
-	for (i = 0; i < edge; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+	if (ref_dir == 0) {
+		edge = (end_db - maskLen) > 0 ? (end_db - maskLen) : 0;
+		for (i = 0; i < edge; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
-	}
-	edge = (end_db + maskLen) > db_length ? db_length : (end_db + maskLen);
-	for (i = edge + 1; i < db_length; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+		edge = (end_db + maskLen) > db_length ? db_length : (end_db + maskLen);
+		for (i = edge + 1; i < db_length; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
 	}
 	return std::make_pair(best0, best1);
@@ -316,7 +329,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 	const unsigned int SIMD_SIZE = VECSIZE_INT * 2;
 	int32_t segLen = (query_length + SIMD_SIZE-1) / SIMD_SIZE; /* number of segment */
 	/* array to record the alignment read ending position of the largest score of each reference position */
-	memset(maxColumn, 0, db_length * sizeof(uint16_t));
+	if (ref_dir == 0) {
+		memset(maxColumn, 0, db_length * sizeof(uint16_t));
+	}
 
 	/* Define 16 byte 0 vector. */
 	simd_int vZero = simdi32_set(0);
@@ -336,6 +351,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi16_set(gap_extend);
+
+	/* F from H before F decays by the smaller gap penalty */
+	simd_int vGapF = simdi16_set(std::min(gap_open, gap_extend));
 
 	simd_int vMaxScore = vZero; /* Trace the highest score of the whole SW matrix. */
 	simd_int vMaxMark = vZero; /* Trace the highest score till the previous column. */
@@ -374,6 +392,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 			/* Get max from vH, vE and vF. */
 			e = simdi_load(pvE + j);
 			vH = simdi16_max(vH, e);
+			const simd_int vHBeforeF = vH;
 			vH = simdi16_max(vH, vF);
 			vMaxColumn = simdi16_max(vMaxColumn, vH);
 
@@ -387,8 +406,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 			simdi_store(pvE + j, e);
 
 			/* Update vF value. */
-			vF = simdui16_subs(vF, vGapE);
-			vF = simdi16_max(vF, vH);
+			vF = simdi16_max(simdui16_subs(vF, vGapF), simdui16_subs(vHBeforeF, vGapO));
 
 			/* Load the next vH. */
 			vH = simdi_load(pvHLoad + j);
@@ -403,7 +421,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 				vMaxColumn = simdi16_max(vMaxColumn, vH); //newly added line
 				simdi_store(pvHStore + j, vH);
 				vH = simdui16_subs(vH, vGapO);
-				vF = simdui16_subs(vF, vGapE);
+				vF = simdui16_subs(vF, vGapF);
 				if (UNLIKELY(!simdi16_gt_any(vF, vH))) goto end;
 			}
 		}
@@ -429,8 +447,12 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 		//fprintf(stderr, "\n");
 
 		/* Record the max score of current column. */
-		maxColumn[i] = simdi16_hmax(vMaxColumn);
-		if (maxColumn[i] == terminate) break;
+		if (ref_dir == 0) {
+			maxColumn[i] = simdi16_hmax(vMaxColumn);
+			if (maxColumn[i] == terminate) break;
+		} else if (max == terminate) {
+			break;
+		}
 	}
 
 	/* Trace the alignment ending position on read. */
@@ -455,18 +477,20 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 	best1.ref = 0;
 	best1.read = 0;
 
-	edge = (end_ref - maskLen) > 0 ? (end_ref - maskLen) : 0;
-	for (i = 0; i < edge; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+	if (ref_dir == 0) {
+		edge = (end_ref - maskLen) > 0 ? (end_ref - maskLen) : 0;
+		for (i = 0; i < edge; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
-	}
-	edge = (end_ref + maskLen) > db_length ? db_length : (end_ref + maskLen);
-	for (i = edge; i < db_length; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+		edge = (end_ref + maskLen) > db_length ? db_length : (end_ref + maskLen);
+		for (i = edge; i < db_length; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
 	}
 
@@ -514,6 +538,9 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi32_set(gap_extend);
 
+	/* F from H before F decays by the smaller gap penalty */
+	simd_int vGapF = simdi32_set(std::min(gap_open, gap_extend));
+
 	simd_int vMaxScore = vZero; /* Trace the highest score of the whole SW matrix. */
 	simd_int vMaxMark = vZero; /* Trace the highest score till the previous column. */
 	int32_t edge, begin = 0, end = db_length, step = 1;
@@ -551,6 +578,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 			/* Get max from vH, vE and vF. */
 			e = simdi_load(pvE + j);
 			vH = simdi32_max(vH, e);
+			const simd_int vHBeforeF = vH;
 			vH = simdi32_max(vH, vF);
 
 			vMaxColumn = simdi32_max(vMaxColumn, vH);
@@ -565,8 +593,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 			simdi_store(pvE + j, e);
 
 			/* Update vF value. */
-			vF = simdui32_subs(vF, vGapE);
-			vF = simdi32_max(vF, vH);
+			vF = simdi32_max(simdui32_subs(vF, vGapF), simdui32_subs(vHBeforeF, vGapO));
 
 			/* Load the next vH. */
 			vH = simdi_load(pvHLoad + j);
@@ -581,7 +608,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 				vMaxColumn = simdi32_max(vMaxColumn, vH); //newly added line
 				simdi_store(pvHStore + j, vH);
 				vH = simdui32_subs(vH, vGapO);
-				vF = simdui32_subs(vF, vGapE);
+				vF = simdui32_subs(vF, vGapF);
 				if (UNLIKELY(! simdi32_gt_any(vF, vH))) goto end;
 			}
 		}
@@ -627,18 +654,20 @@ std::pair<alignment_end, alignment_end> sw_sse2_int(
 	best1.ref = 0;
 	best1.read = 0;
 
-	edge = (end_ref - maskLen) > 0 ? (end_ref - maskLen) : 0;
-	for (i = 0; i < edge; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+	if (ref_dir == 0) {
+		edge = (end_ref - maskLen) > 0 ? (end_ref - maskLen) : 0;
+		for (i = 0; i < edge; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
-	}
-	edge = (end_ref + maskLen) > db_length ? db_length : (end_ref + maskLen);
-	for (i = edge; i < db_length; i ++) {
-		if (maxColumn[i] > best1.score) {
-			best1.score = maxColumn[i];
-			best1.ref = i;
+		edge = (end_ref + maskLen) > db_length ? db_length : (end_ref + maskLen);
+		for (i = edge; i < db_length; i ++) {
+			if (maxColumn[i] > best1.score) {
+				best1.score = maxColumn[i];
+				best1.ref = i;
+			}
 		}
 	}
 
@@ -656,20 +685,33 @@ SmithWaterman::SmithWaterman(size_t maxSequenceLength, int aaSize, bool aaBiasCo
 	targetCapacity = maxSequenceLength + 1;
 	blockQueryCapacity = 0;
 	blockTargetCapacity = 0;
+	queryAllocated = false;
+	targetAllocated = false;
+	tmp_composition_bias = NULL;
+	scorePerCol = NULL;
+	profile_word_linear_data = NULL;
 
 	simdData = new simd_data();
 	profile = new s_profile();
 	block = new s_block();
 	profile->profile_word_linear = new short*[aaSize];
 	block->mat_aa = block_new_simple_aamatrix(1, -1);
-
-	allocQuery();
-	allocTarget();
+	if (subMat != NULL) {
+		for (int aa1 = 0; aa1 < aaSize; aa1++) {
+			for (int aa2 = 0; aa2 < aaSize; aa2++) {
+				block_set_aamatrix_num(block->mat_aa, aa1, aa2, subMat->subMatrix[aa1][aa2]);
+			}
+		}
+	}
 }
 
 SmithWaterman::~SmithWaterman(){
-	freeQuery();
-	freeTarget();
+	if (queryAllocated) {
+		freeQuery();
+	}
+	if (targetAllocated) {
+		freeTarget();
+	}
 	freeBlockTrace();
 	block_free_aamatrix(block->mat_aa);
 	delete [] profile->profile_word_linear;
@@ -679,21 +721,27 @@ SmithWaterman::~SmithWaterman(){
 }
 
 void SmithWaterman::resizeQuery(size_t queryLen) {
-	if (queryLen + 1 <= queryCapacity) {
+	if (queryAllocated && queryLen + 1 <= queryCapacity) {
 		return;
 	}
-	freeQuery();
-	queryCapacity = queryLen + 1;
+	if (queryAllocated) {
+		freeQuery();
+	}
+	queryCapacity = std::max(queryCapacity, queryLen + 1);
 	allocQuery();
+	queryAllocated = true;
 }
 
 void SmithWaterman::resizeTarget(size_t targetLen) {
-	if (targetLen + 1 <= targetCapacity) {
+	if (targetAllocated && targetLen + 1 <= targetCapacity) {
 		return;
 	}
-	freeTarget();
-	targetCapacity = targetLen + 1;
+	if (targetAllocated) {
+		freeTarget();
+	}
+	targetCapacity = std::max(targetCapacity, targetLen + 1);
 	allocTarget();
+	targetAllocated = true;
 }
 
 void SmithWaterman::resizeBlockTrace(size_t queryLen, size_t targetLen) {
@@ -821,16 +869,16 @@ s_align SmithWaterman::ssw_align (
         const double  evalueThr,
         EvalueComputation * evaluer,
         const int covMode, const float covThr, const float correlationScoreWeight,
-        const int32_t maskLen) {
+        const int32_t maskLen, const s_align *forward) {
     resizeTarget(db_length);
     s_align alignment;
     // check if both query and target are profiles
 	if (profile->isProfile) {
         alignment = ssw_align_private<SmithWaterman::PROFILE_SEQ>(db_num_sequence, db_length, backtrace, gap_open,
-                                                                  gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen);
+                                                                  gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, forward);
     } else {
         alignment = ssw_align_private<SmithWaterman::SEQ_SEQ>(db_num_sequence, db_length, backtrace, gap_open,
-                                                              gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen);
+                                                              gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, forward);
     }
     return alignment;
 }
@@ -847,12 +895,18 @@ s_align SmithWaterman::ssw_align_private (
 	const double  evalueThr,
 	EvalueComputation * evaluer,
 	const int covMode, const float covThr, const float correlationScoreWeight,
-	const int32_t maskLen) {
+	const int32_t maskLen, const s_align *forward) {
 
 	int32_t query_length = profile->query_length;
 
-	// find the alignment position
-	s_align align = alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen);
+	// find the end position unless SWIPE already did
+	s_align align = (forward != NULL) ? *forward : alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen);
+	if (align.word == 1 && align.score1 + profile->bias < UCHAR_MAX) {
+		align.word = 0;
+	} else if (align.word == 0 && align.score1 + profile->bias >= UCHAR_MAX) {
+		// signed 8-bit SWIPE scores up to 254, which can exceed unsigned byte SSW's 255 - bias limit
+		align.word = 1;
+	}
 	align.evalue = evaluer->computeEvalue(align.score1, query_length);
 
 	// no residue could be aligned
@@ -920,17 +974,47 @@ s_align SmithWaterman::alignScoreEndPos (
 		Debug(Debug::ERROR) << "Not initialized profile\n";
 	}
 	// 1. byte
+	if (!profile->hasProfileByte) {
+		if (type == PROFILE_SEQ) {
+			createQueryProfile<int8_t, VECSIZE_INT * 4, PROFILE>(profile->profile_byte, profile->query_sequence, NULL,
+			                                                     profile->mat, query_length, profile->alphabetSize, profile->bias, 0, query_length);
+		} else {
+			createQueryProfile<int8_t, VECSIZE_INT * 4, SUBSTITUTIONMATRIX>(profile->profile_byte, profile->query_sequence, profile->composition_bias,
+			                                                                profile->mat, query_length, profile->alphabetSize, profile->bias, 0, 0);
+		}
+		profile->hasProfileByte = true;
+	}
 	bests = sw_sse2_byte<type>(db_sequence, 0, db_length, query_length, gap_open, gap_extend,
 				profile->profile_byte, UCHAR_MAX, profile->bias, maskLen, simdData);
 	r.word = 0;
 	// 2. word
 	if (bests.first.score == 255) {
+		if (!profile->hasProfileWord) {
+			if (type == PROFILE_SEQ) {
+				createQueryProfile<int16_t, VECSIZE_INT * 2, PROFILE>(profile->profile_word, profile->query_sequence, NULL,
+				                                                      profile->mat, query_length, profile->alphabetSize, 0, 0, query_length);
+			} else {
+				createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_word, profile->query_sequence, profile->composition_bias,
+				                                                                 profile->mat, query_length, profile->alphabetSize, 0, 0, 0);
+			}
+			profile->hasProfileWord = true;
+		}
 		bests = sw_sse2_word<type>(db_sequence, 0, db_length, query_length, gap_open, gap_extend,
                     profile->profile_word, INT16_MAX, maskLen, simdData);
         r.word = 1;
 	}
 	// 3. int
 	if (bests.first.score == INT16_MAX) {
+		if (!profile->hasProfileInt) {
+			if (type == PROFILE_SEQ) {
+				createQueryProfile<int32_t, VECSIZE_INT * 1, PROFILE>(profile->profile_int, profile->query_sequence, NULL,
+				                                                      profile->mat, query_length, profile->alphabetSize, 0, 0, query_length);
+			} else {
+				createQueryProfile<int32_t, VECSIZE_INT * 1, SUBSTITUTIONMATRIX>(profile->profile_int, profile->query_sequence, profile->composition_bias,
+				                                                                 profile->mat, query_length, profile->alphabetSize, 0, 0, 0);
+			}
+			profile->hasProfileInt = true;
+		}
 		bests = sw_sse2_int<type>(db_sequence, 0, db_length, query_length, gap_open, gap_extend,
 					profile->profile_int, UINT32_MAX, maskLen, simdData);
 		r.word = 2;
@@ -1063,14 +1147,14 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 	size_t cigar_len, queryPos, targetPos;
 	uint32_t aaIds;
+	Cigar* cigar = NULL;
 
-	Cigar* cigar = block_new_cigar(res.query_idx, res.reference_idx);
-	// char ops_char[] = {' ', 'M', '=', 'X', 'I', 'D'};
 	if (res.score != target_score && !(target_score == INT16_MAX && res.score >= target_score)) {
 		r.score1 = UINT32_MAX;
 		goto cleanup;
 	}
 
+	cigar = block_new_cigar(res.query_idx, res.reference_idx);
 	block_cigar_aa_trace_xdrop(block->block_trace, res.query_idx, res.reference_idx, cigar);
 	cigar_len = block_len_cigar(cigar);
 	// the CIGAR is empty if the trace is invalid
@@ -1132,7 +1216,9 @@ s_align SmithWaterman::alignStartPosBacktraceBlock(
 
 cleanup:
 	block_free_padded_aa(target);
-	block_free_cigar(cigar);
+	if (cigar != NULL) {
+		block_free_cigar(cigar);
+	}
 	if (type == PROFILE_SEQ) {
 		block_free_aaprofile(queryProfile);
 	} else if (type == SEQ_SEQ) {
@@ -1158,7 +1244,7 @@ s_align SmithWaterman::alignStartPosBacktrace (
     int32_t query_length = profile->query_length;
     int32_t queryOffset = query_length - r.qEndPos1 - 1;
 
-	std::pair<alignment_end, alignment_end> bests_reverse;
+	std::pair<alignment_end, alignment_end> bests_reverse = {};
 
     // Find the beginning position of the best alignment.
     if (r.word == 0) {
@@ -1228,6 +1314,7 @@ s_align SmithWaterman::alignStartPosBacktrace (
 
     // only start and end point are needed
     if (alignmentMode == 1 || hasLowerCoverage) {
+        r.identicalAACnt = 0;
         return r;
     }
 
@@ -1272,9 +1359,9 @@ s_align SmithWaterman::alignStartPosBacktrace (
 }
 
 template
-s_align SmithWaterman::ssw_align_private<SmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, EvalueComputation*, const int, const float, const float, const int32_t);
+s_align SmithWaterman::ssw_align_private<SmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, EvalueComputation*, const int, const float, const float, const int32_t, const s_align*);
 template
-s_align SmithWaterman::ssw_align_private<SmithWaterman::PROFILE_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, EvalueComputation*, const int, const float, const float, const int32_t);
+s_align SmithWaterman::ssw_align_private<SmithWaterman::PROFILE_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, EvalueComputation*, const int, const float, const float, const int32_t, const s_align*);
 
 template
 s_align SmithWaterman::alignScoreEndPos<SmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t);
@@ -1419,18 +1506,11 @@ void SmithWaterman::ssw_init(const Sequence* q,
     }
     bias = abs(bias) + abs(compositionBias);
     profile->bias = bias;
+    profile->hasProfileByte = false;
+    profile->hasProfileWord = false;
+    profile->hasProfileInt = false;
 
     if (isProfile) {
-        // offset = 1 when createQueryProfile
-        // create byte version of profiles
-        createQueryProfile<int8_t, VECSIZE_INT * 4, PROFILE>(profile->profile_byte, profile->query_sequence, NULL,
-                                                            profile->mat, q->L, alphabetSize, profile->bias, 0, q->L);
-		// create word version of profiles
-		createQueryProfile<int16_t, VECSIZE_INT * 2, PROFILE>(profile->profile_word, profile->query_sequence, NULL,
-															profile->mat, q->L, alphabetSize, 0, 0, q->L);
-		// create int version of profiles
-		createQueryProfile<int32_t, VECSIZE_INT * 1, PROFILE>(profile->profile_int, profile->query_sequence, NULL,
-															profile->mat, q->L, alphabetSize, 0, 0, q->L);
  	  	// create linear version of word profile
     	for (int32_t i = 0; i< alphabetSize; i++) {
             profile->profile_word_linear[i] = &profile_word_linear_data[i*q->L];
@@ -1439,12 +1519,6 @@ void SmithWaterman::ssw_init(const Sequence* q,
             }
         }
     } else {
-        // create byte version of query profile
-        createQueryProfile<int8_t, VECSIZE_INT * 4, SUBSTITUTIONMATRIX>(profile->profile_byte, profile->query_sequence, profile->composition_bias, profile->mat, q->L, alphabetSize, bias, 0, 0);
-        // create word version of query profile
-        createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_word, profile->query_sequence, profile->composition_bias, profile->mat, q->L, alphabetSize, 0, 0, 0);
-        // create int version of query profile
-		createQueryProfile<int32_t, VECSIZE_INT * 1, SUBSTITUTIONMATRIX>(profile->profile_int, profile->query_sequence, profile->composition_bias, profile->mat, q->L, alphabetSize, 0, 0, 0);
 		// create linear version of word profile
         for (int32_t i = 0; i< alphabetSize; i++) {
             profile->profile_word_linear[i] = &profile_word_linear_data[i*q->L];
@@ -1481,10 +1555,12 @@ void SmithWaterman::ssw_init(const Sequence* q,
 			block->query_bias_arr[i] = profile->composition_bias_rev[i];
 		}
 
-		for (int aa1 = 0; aa1 < m->alphabetSize; aa1++) {
-			for (int aa2 = 0; aa2 < m->alphabetSize; aa2++) {
-				// instead of num2aa, use aa directly
-				block_set_aamatrix_num(block->mat_aa, aa1, aa2, m->subMatrix[aa1][aa2]);
+		if (m != this->subMat) {
+			for (int aa1 = 0; aa1 < m->alphabetSize; aa1++) {
+				for (int aa2 = 0; aa2 < m->alphabetSize; aa2++) {
+					// instead of num2aa, use aa directly
+					block_set_aamatrix_num(block->mat_aa, aa1, aa2, m->subMatrix[aa1][aa2]);
+				}
 			}
 		}
 	}
