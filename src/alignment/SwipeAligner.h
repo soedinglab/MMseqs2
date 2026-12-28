@@ -2,67 +2,55 @@
 #define SWIPE_ALIGNER_H
 
 #include "StripedSmithWaterman.h"
-#include "simd.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 class BaseMatrix;
 class Sequence;
 
-// SWIPE: one query against one target per SIMD lane
+// SWIPE: one query (sequence or HMM profile) against one target per SIMD lane
 class SwipeAligner {
 public:
     static const int MAX_LETTERS = 32;
 
-    // one per matrix and scale, shared by all aligners
-    struct BiasTable {
-        std::vector<int8_t> bias;
-        std::vector<int> offsets;
-        // column of the substitution matrix for every letter
-        std::vector<int16_t> letterScores;
-    };
-
-    SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend);
+    SwipeAligner(BaseMatrix *subMat, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend);
     ~SwipeAligner();
+
+    static bool isSupported();
+    static size_t minBatchSize();
 
     void initQuery(const Sequence *query);
 
-    static BiasTable createBiasTable(const BaseMatrix *subMat, float scale);
-    static void computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias);
-
-    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
+    // Computes forward Smith-Waterman score and end position for `count` targets.
+    // Hits with score < minScore may skip exact end-position recovery (always returned with score < minScore).
+    // Sets alignments[i].word = 0 (8-bit), 1 (16-bit), or 2 (overflowed 16-bit -> caller falls back to SSW).
+    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore = 0);
 
 private:
-    template <typename T>
-    void alignFull(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
+    struct SimdData;
+
+    template <typename T, bool UsePssm>
+    void alignBlockMaxK2(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore);
 
     BaseMatrix *subMat;
-    const BiasTable *biasTable;
     int alphabetSize;
     bool aaBiasCorrection;
+    float aaBiasCorrectionScale;
     int gapOpen;
     int gapExtend;
 
+    bool isProfile;
+    int startWord;
     int queryLength;
-    std::vector<unsigned char> query;
+    int minSub;
+    int maxSub;
+
     std::vector<int8_t> bias;
+    std::vector<float> tmpBias;
 
-    int matrixBias;
-    int byteBias;
-
-    simd_int *scoreLo8;
-    simd_int *scoreHi8;
-    simd_int *scoreLo16;
-    simd_int *scoreHi16;
-
-    size_t capacity;
-    simd_int *rowBias8;
-    simd_int *rowSub16;
-    simd_int *rowIndex;
-    simd_int *hColumn;
-    simd_int *eColumn;
-    simd_int *columnScores;
-
+    SimdData *simd;
     std::vector<size_t> targetIds;
 
     void resize(size_t length);

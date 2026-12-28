@@ -143,6 +143,23 @@ Matcher::result_t Matcher::getSWResult(Sequence* dbSeq, const int diagonal, bool
     return result;
 }
 
+Matcher::result_t Matcher::scoreOnlyResult(DBKeyType dbKey, int origQueryLen, int dbLen, bool isReverse, const s_align &alignment, EvalueComputation *evaluer) {
+    const unsigned int qStartPos = alignment.qStartPos1;
+    const unsigned int dbStartPos = alignment.dbStartPos1;
+    const unsigned int qEndPos = alignment.qEndPos1;
+    const unsigned int dbEndPos = alignment.dbEndPos1;
+    const unsigned int alnLength = computeAlnLength(qStartPos, qEndPos, dbStartPos, dbEndPos);
+    const unsigned int qAlnLen = std::max(qEndPos, static_cast<unsigned int>(1));
+    const unsigned int dbAlnLen = std::max(dbEndPos, static_cast<unsigned int>(1));
+    const float seqId = estimateSeqIdByScorePerCol(alignment.score1, qAlnLen, dbAlnLen);
+    const double evalue = evaluer->computeEvalue(alignment.score1, origQueryLen);
+    const int bitScore = static_cast<int>(evaluer->computeBitScore(alignment.score1) + 0.5);
+    if (isReverse) {
+        return result_t(dbKey, bitScore, 0.0f, 0.0f, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbEndPos, dbStartPos, dbLen, "");
+    }
+    return result_t(dbKey, bitScore, 0.0f, 0.0f, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbStartPos, dbEndPos, dbLen, "");
+}
+
 
 void Matcher::readAlignmentResults(std::vector<result_t> &result, char *data, bool readCompressed) {
     if(data == NULL) {

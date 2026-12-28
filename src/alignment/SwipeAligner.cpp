@@ -1,442 +1,544 @@
 // the kernels are 128 or 256 bit wide, also in an AVX512 build
 #define MMSEQS_FORCE_SIMD256 1
 
+#include "simd.h"
 #include "SwipeAligner.h"
 #include "SubstitutionMatrix.h"
 #include "Sequence.h"
+#include "Parameters.h"
 #include "Debug.h"
-#include "Util.h"
 #include "FastSort.h"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 
-template <typename T>
-struct SwipeLanes;
+// ARM Clang >= 20.1.5 may define AVX2 (32B SIMDe vectors) alongside NEON; only use 16B NEON intrinsics when vector width is 16B
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2) && !defined(AVX512)
+#define SWIPE_USE_NEON 1
+#endif
 
-template <>
-struct SwipeLanes<uint8_t> {
-    static const int COUNT = VECSIZE_INT * 4;
-    static const int MAX = UINT8_MAX;
-    static inline simd_int set(int x) { return simdi8_set(static_cast<char>(x)); }
-    static inline simd_int addScore(simd_int a, simd_int b, simd_int bias) { return simdui8_subs(simdui8_adds(a, b), bias); }
-    static inline simd_int adds(simd_int a, simd_int b) { return simdui8_adds(a, b); }
-    static inline simd_int subs(simd_int a, simd_int b) { return simdui8_subs(a, b); }
-    static inline simd_int max(simd_int a, simd_int b) { return simdui8_max(a, b); }
-    static inline simd_int gt(simd_int a, simd_int b) { return simdi8_gt(simdi_xor(a, simdi8_set(-128)), simdi_xor(b, simdi8_set(-128))); }
-    static inline simd_int eq(simd_int a, simd_int b) { return simdi8_eq(a, b); }
+static const int SWIPE_BLOCK_ROWS = 32;
+
+struct alignas(ALIGN_INT) SwipeHePair {
+    simd_int h;
+    simd_int e;
+};
+static_assert(sizeof(SwipeHePair) == 2 * sizeof(simd_int), "SwipeHePair must be tightly packed");
+
+struct SwipeAligner::SimdData {
+    size_t capacity = 0;
+    void *queryBuf = NULL;
+    // interleaved [2*i] = lo (0..15), [2*i + 1] = hi (16..31), signed int8
+    simd_int *pssm8 = NULL;
+    SwipeHePair *heColumn = NULL;
+    simd_int *hColPrev = NULL;
+#ifndef SWIPE_USE_NEON
+    void *matrixBuf = NULL;
+    simd_int *scoreLo8 = NULL;
+    simd_int *scoreHi8 = NULL;
+    simd_int *columnScores = NULL;
+    simd_int *rowBias8 = NULL;
+    simd_int *rowBias16 = NULL;
+    std::vector<unsigned char> query;
+    bool hasRowBias8 = false;
+    bool hasRowBias16 = false;
+#endif
+
+    ~SimdData() {
+        free(queryBuf);
+#ifndef SWIPE_USE_NEON
+        free(matrixBuf);
+#endif
+    }
 };
 
+bool SwipeAligner::isSupported() {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    return false;
+#elif defined(SIMDE_X86_SSE2_NATIVE) && !defined(SIMDE_X86_SSE4_1_NATIVE)
+    // Plain SSE2 lacks native pshufb (SSSE3), pmaxsb and pblendvb (SSE4.1); SIMDe emulation is slower than Farrar
+    return false;
+#else
+    return true;
+#endif
+}
+
+size_t SwipeAligner::minBatchSize() {
+    // Below one full 8-bit vector of targets, lane underutilization makes SWIPE slower than striped Farrar
+    return sizeof(simd_int);
+}
+
+struct LaneIdx {
+    simd_int lo;
+#ifndef SWIPE_USE_NEON
+    simd_int hi;
+#endif
+};
+
+template <typename T>
+struct SwipeOpsBase {
+    typedef typename std::make_unsigned<T>::type BlkT;
+    static const int LANES = static_cast<int>(sizeof(simd_int) / sizeof(T));
+    static const int FLOOR = (sizeof(T) == 1) ? -128 : 0;
+    static const int OVERFLOW_SCORE = std::numeric_limits<T>::max();
+    static const int BLK_WRAP = 1 << (8 * sizeof(T));
+    static const int WORD = static_cast<int>(sizeof(T) - 1);
+
+#ifndef SWIPE_USE_NEON
+    static inline LaneIdx getLaneIndices(const unsigned char *letters) {
+        unsigned char lo[sizeof(simd_int)], hi[sizeof(simd_int)];
+        memset(lo, 0x80, sizeof(lo));
+        memset(hi, 0x80, sizeof(hi));
+        // For int16_t, place index in the high byte of each 16-bit lane so srai(8) sign-extends cleanly
+        for (int l = 0; l < LANES; l++) {
+            const size_t pos = static_cast<size_t>(l) * sizeof(T) + (sizeof(T) - 1);
+            const unsigned char c = letters[l];
+            if (c < 16) {
+                lo[pos] = c;
+            } else {
+                hi[pos] = static_cast<unsigned char>(c - 16);
+            }
+        }
+        return { simdi_loadu(reinterpret_cast<const simd_int *>(lo)),
+                 simdi_loadu(reinterpret_cast<const simd_int *>(hi)) };
+    }
+
+    static inline simd_int rawLookup(simd_int lo, simd_int hi, LaneIdx idx) {
+        return simdi_or(simdi8_shuffle(lo, idx.lo), simdi8_shuffle(hi, idx.hi));
+    }
+#endif
+};
+
+template <typename T>
+struct SwipeOps;
+
+// Signed int8 shifted by -128 (floor = -128 -> true 0, saturates at +127 -> true 255)
 template <>
-struct SwipeLanes<int16_t> {
-    static const int COUNT = VECSIZE_INT * 2;
-    static const int MAX = INT16_MAX;
+struct SwipeOps<int8_t> : SwipeOpsBase<int8_t> {
+    static inline simd_int set(int x) { return simdi8_set(static_cast<char>(x)); }
+    static inline simd_int max(simd_int a, simd_int b) { return simdi8_max(a, b); }
+    static inline simd_int gt(simd_int a, simd_int b) { return simdi8_gt(a, b); }
+    static inline simd_int adds(simd_int a, simd_int b) { return simdi8_adds(a, b); }
+    static inline simd_int gapSubs(simd_int a, simd_int b) { return simdi8_subs(a, b); }
+    static inline simd_int addBias(simd_int s, simd_int rb) { return simdi8_adds(s, rb); }
+
+#ifdef SWIPE_USE_NEON
+    static inline LaneIdx getLaneIndices(const unsigned char *letters) {
+        return { simdi_loadu(reinterpret_cast<const simd_int *>(letters)) };
+    }
+
+    static inline void lookupPssm2(const simd_int *pssmRow, LaneIdx i0, LaneIdx i1, simd_int &s0, simd_int &s1) {
+        uint8x16x2_t tbl = vld1q_u8_x2(reinterpret_cast<const uint8_t *>(pssmRow));
+        s0 = vreinterpretq_s64_u8(vqtbl2q_u8(tbl, vreinterpretq_u8_s64(i0.lo)));
+        s1 = vreinterpretq_s64_u8(vqtbl2q_u8(tbl, vreinterpretq_u8_s64(i1.lo)));
+    }
+#else
+    static inline simd_int lookupPair(simd_int lo, simd_int hi, LaneIdx idx) {
+        return rawLookup(lo, hi, idx);
+    }
+
+    static inline void lookupPssm2(const simd_int *pssmRow, LaneIdx i0, LaneIdx i1, simd_int &s0, simd_int &s1) {
+        const simd_int pLo = pssmRow[0], pHi = pssmRow[1];
+        s0 = lookupPair(pLo, pHi, i0);
+        s1 = lookupPair(pLo, pHi, i1);
+    }
+#endif
+};
+
+// Unshifted int16 (Nonnegative-e theorem: e >= 0 clamps max(adds(vHd, s), e) >= 0 automatically, range 0..32766)
+// Reuses signed pssm8 / scoreLo8 / scoreHi8 directly via sign-extension
+template <>
+struct SwipeOps<int16_t> : SwipeOpsBase<int16_t> {
     static inline simd_int set(int x) { return simdi16_set(static_cast<short>(x)); }
-    static inline simd_int addScore(simd_int a, simd_int b, simd_int) { return simdi16_max(simdi16_adds(a, b), simdi_setzero()); }
-    static inline simd_int subs(simd_int a, simd_int b) { return simdi16_subs(a, b); }
     static inline simd_int max(simd_int a, simd_int b) { return simdi16_max(a, b); }
     static inline simd_int gt(simd_int a, simd_int b) { return simdi16_gt(a, b); }
-    static inline simd_int eq(simd_int a, simd_int b) { return simdi16_eq(a, b); }
-    static inline simd_int adds(simd_int a, simd_int b) { return simdi16_add(a, b); }
-};
+    static inline simd_int adds(simd_int a, simd_int b) { return simdi16_adds(a, b); }
+    static inline simd_int gapSubs(simd_int a, simd_int b) { return simdui16_subs(a, b); }
+    static inline simd_int addBias(simd_int s, simd_int rb) { return simdi16_add(s, rb); }
 
-static const int SWIPE_MAX_LANES = VECSIZE_INT * 4;
-
-// shuffle indices into the 0-15 and 16-31 score tables
-template <typename T>
-static inline void getLaneIndices(const unsigned char *letters, simd_int &indexLo, simd_int &indexHi) {
-    unsigned char lo[SWIPE_MAX_LANES];
-    unsigned char hi[SWIPE_MAX_LANES];
-    for (int l = 0; l < SwipeLanes<T>::COUNT; l++) {
-        unsigned char c = letters[l];
-        lo[l * sizeof(T)] = (c < 16) ? c : 0x80;
-        hi[l * sizeof(T)] = (c >= 16) ? static_cast<unsigned char>(c - 16) : 0x80;
-        if (sizeof(T) == 2) {
-            lo[l * 2 + 1] = 0x80;
-            hi[l * 2 + 1] = 0x80;
-        }
+#ifdef SWIPE_USE_NEON
+    static inline LaneIdx getLaneIndices(const unsigned char *letters) {
+        return { vreinterpretq_s64_u8(vcombine_u8(vld1_u8(letters), vdup_n_u8(0))) };
     }
-    indexLo = simdi_loadu((const simd_int *) lo);
-    indexHi = simdi_loadu((const simd_int *) hi);
-}
 
-static inline simd_int computeLaneScores(simd_int scoreLo, simd_int scoreHi, simd_int indexLo, simd_int indexHi) {
-    return simdi_or(simdi8_shuffle(scoreLo, indexLo), simdi8_shuffle(scoreHi, indexHi));
-}
+    static inline void lookupPssm2(const simd_int *pssmRow, LaneIdx i0, LaneIdx i1, simd_int &s0, simd_int &s1) {
+        int8x16x2_t tbl = vld1q_s8_x2(reinterpret_cast<const int8_t *>(pssmRow));
+        s0 = vreinterpretq_s64_s16(vmovl_s8(vqtbl2_s8(tbl, vget_low_u8(vreinterpretq_u8_s64(i0.lo)))));
+        s1 = vreinterpretq_s64_s16(vmovl_s8(vqtbl2_s8(tbl, vget_low_u8(vreinterpretq_u8_s64(i1.lo)))));
+    }
+#else
+    static inline simd_int lookupPair(simd_int lo, simd_int hi, LaneIdx idx) {
+        return simdi16_srai(rawLookup(lo, hi, idx), 8);
+    }
+
+    static inline void lookupPssm2(const simd_int *pssmRow, LaneIdx i0, LaneIdx i1, simd_int &s0, simd_int &s1) {
+        const simd_int pLo = pssmRow[0], pHi = pssmRow[1];
+        s0 = lookupPair(pLo, pHi, i0);
+        s1 = lookupPair(pLo, pHi, i1);
+    }
+#endif
+};
 
 template <typename T>
 static inline T getLaneValue(const simd_int *v, int lane) {
-    return ((const T *) v)[lane];
+    T value;
+    memcpy(&value, reinterpret_cast<const char *>(v) + static_cast<size_t>(lane) * sizeof(T), sizeof(T));
+    return value;
 }
 
-template <typename T>
-static inline void setLaneValue(simd_int *v, int lane, T value) {
-    ((T *) v)[lane] = value;
-}
-
-// as SubstitutionMatrix::calcLocalAaBiasCorrection
-static const int BIAS_WINDOW_SIZE = 40;
-
-// float part of calcLocalAaBiasCorrection
-__attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subMat, const short *subMatRow, int sumSubScores, int windowLength, float scale) {
-    float deltaS_i = (float) sumSubScores;
-    deltaS_i /= -1.0 * static_cast<float>(windowLength);
-    for (int a = 0; a < subMat->alphabetSize; a++) {
-        deltaS_i += subMat->pBack[a] * static_cast<float>(subMatRow[a]);
+static inline void packScoreTable(const int8_t scores[SwipeAligner::MAX_LETTERS], simd_int &lo, simd_int &hi) {
+    int8_t lo8[sizeof(simd_int)], hi8[sizeof(simd_int)];
+    for (size_t p = 0; p < sizeof(simd_int); p++) {
+        lo8[p] = scores[p & 15];
+        hi8[p] = scores[16 + (p & 15)];
     }
-    float compositionBias = scale * deltaS_i;
-    return static_cast<int8_t>((compositionBias < 0.0) ? compositionBias - 0.5 : compositionBias + 0.5);
+    lo = simdi_loadu(reinterpret_cast<const simd_int *>(lo8));
+    hi = simdi_loadu(reinterpret_cast<const simd_int *>(hi8));
 }
 
-SwipeAligner::BiasTable SwipeAligner::createBiasTable(const BaseMatrix *subMat, float scale) {
-    BiasTable biasTable;
-    biasTable.offsets.resize((BIAS_WINDOW_SIZE + 1) * subMat->alphabetSize);
-    biasTable.letterScores.resize(subMat->alphabetSize * MAX_LETTERS, 0);
-    for (int a = 0; a < subMat->alphabetSize; a++) {
-        for (int b = 0; b < subMat->alphabetSize; b++) {
-            biasTable.letterScores[b * MAX_LETTERS + a] = subMat->subMatrix[a][b];
-        }
-    }
-    for (int windowLength = 1; windowLength <= BIAS_WINDOW_SIZE; windowLength++) {
-        const int otherLetters = windowLength - 1;
-        for (int r = 0; r < subMat->alphabetSize; r++) {
-            const short *subMatRow = subMat->subMatrix[r];
-            int minScore = *std::min_element(subMatRow, subMatRow + subMat->alphabetSize);
-            int maxScore = *std::max_element(subMatRow, subMatRow + subMat->alphabetSize);
-            biasTable.offsets[windowLength * subMat->alphabetSize + r] = static_cast<int>(biasTable.bias.size()) - otherLetters * minScore;
-            for (int sum = otherLetters * minScore; sum <= otherLetters * maxScore; sum++) {
-                biasTable.bias.push_back(computeLetterBias(subMat, subMatRow, sum, windowLength, scale));
-            }
-        }
-    }
-    return biasTable;
-}
-
-void SwipeAligner::computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias) {
-    bias.assign(q->L, 0);
-    if (aaBiasCorrection) {
-        const unsigned char *seq = q->numSequence;
-        // score sum of the window for every letter
-        int16_t windowScores[MAX_LETTERS] = {0};
-        int minPos = 0;
-        int maxPos = 0;
-        for (int i = 0; i < q->L; i++) {
-            for (; maxPos < std::min(q->L, i + BIAS_WINDOW_SIZE / 2); maxPos++) {
-                const int16_t *letterScores = biasTable.letterScores.data() + seq[maxPos] * MAX_LETTERS;
-                for (int a = 0; a < MAX_LETTERS; a++) {
-                    windowScores[a] += letterScores[a];
-                }
-            }
-            for (; minPos < std::max(0, i - BIAS_WINDOW_SIZE / 2); minPos++) {
-                const int16_t *letterScores = biasTable.letterScores.data() + seq[minPos] * MAX_LETTERS;
-                for (int a = 0; a < MAX_LETTERS; a++) {
-                    windowScores[a] -= letterScores[a];
-                }
-            }
-            int sumSubScores = windowScores[seq[i]] - subMat->subMatrix[seq[i]][seq[i]];
-            int windowLength = maxPos - minPos;
-            bias[i] = biasTable.bias[biasTable.offsets[windowLength * subMat->alphabetSize + seq[i]] + sumSubScores];
-        }
-    }
-}
-
-SwipeAligner::SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend)
-    : subMat(subMat), biasTable(biasTable), alphabetSize(subMat->alphabetSize), aaBiasCorrection(aaBiasCorrection),
-      gapOpen(gapOpen), gapExtend(gapExtend), queryLength(0), matrixBias(0), byteBias(0), capacity(0), rowBias8(NULL), rowSub16(NULL), rowIndex(NULL),
-      hColumn(NULL), eColumn(NULL) {
+SwipeAligner::SwipeAligner(BaseMatrix *subMat, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend)
+    : subMat(subMat), alphabetSize(subMat->alphabetSize), aaBiasCorrection(aaBiasCorrection),
+      aaBiasCorrectionScale(aaBiasCorrectionScale), gapOpen(gapOpen), gapExtend(gapExtend),
+      isProfile(false), startWord(0), queryLength(0), minSub(0), maxSub(0), simd(new SimdData()) {
     if (alphabetSize > SwipeAligner::MAX_LETTERS) {
         Debug(Debug::ERROR) << "SWIPE supports alphabets of at most 32 letters\n";
         EXIT(EXIT_FAILURE);
     }
-    bias.reserve(maxSeqLen);
-    columnScores = malloc_simd_int(2 * alphabetSize * sizeof(simd_int));
-    scoreLo8 = malloc_simd_int(alphabetSize * sizeof(simd_int));
-    scoreHi8 = malloc_simd_int(alphabetSize * sizeof(simd_int));
-    scoreLo16 = malloc_simd_int(alphabetSize * sizeof(simd_int));
-    scoreHi16 = malloc_simd_int(alphabetSize * sizeof(simd_int));
     for (int a = 0; a < alphabetSize; a++) {
         for (int b = 0; b < alphabetSize; b++) {
-            matrixBias = std::max(matrixBias, -static_cast<int>(subMat->subMatrix[a][b]));
+            int s = subMat->subMatrix[a][b];
+            minSub = std::min(minSub, s);
+            maxSub = std::max(maxSub, s);
         }
     }
+#ifndef SWIPE_USE_NEON
+    simd->matrixBuf = mem_align(ALIGN_INT, 4 * static_cast<size_t>(alphabetSize) * sizeof(simd_int));
+    simd_int *matPtr = static_cast<simd_int *>(simd->matrixBuf);
+    simd->scoreLo8 = matPtr;
+    simd->scoreHi8 = matPtr + alphabetSize;
+    simd->columnScores = matPtr + 2 * alphabetSize;
     for (int a = 0; a < alphabetSize; a++) {
-        unsigned char lo8[sizeof(simd_int)], hi8[sizeof(simd_int)], lo16[sizeof(simd_int)], hi16[sizeof(simd_int)];
-        for (size_t p = 0; p < sizeof(simd_int); p++) {
-            int bLo = p % 16;
-            int bHi = 16 + p % 16;
-            int sLo = (bLo < alphabetSize) ? subMat->subMatrix[bLo][a] : 0;
-            int sHi = (bHi < alphabetSize) ? subMat->subMatrix[bHi][a] : 0;
-            lo8[p] = static_cast<unsigned char>(sLo + matrixBias);
-            hi8[p] = static_cast<unsigned char>(sHi + matrixBias);
-            lo16[p] = static_cast<unsigned char>(sLo + 64);
-            hi16[p] = static_cast<unsigned char>(sHi + 64);
+        int8_t scores[MAX_LETTERS] = {0};
+        for (int b = 0; b < alphabetSize; b++) {
+            scores[b] = static_cast<int8_t>(subMat->subMatrix[b][a]);
         }
-        scoreLo8[a] = simdi_loadu((const simd_int *) lo8);
-        scoreHi8[a] = simdi_loadu((const simd_int *) hi8);
-        scoreLo16[a] = simdi_loadu((const simd_int *) lo16);
-        scoreHi16[a] = simdi_loadu((const simd_int *) hi16);
+        packScoreTable(scores, simd->scoreLo8[a], simd->scoreHi8[a]);
     }
+#endif
 }
 
 SwipeAligner::~SwipeAligner() {
-    free(scoreLo8);
-    free(scoreHi8);
-    free(scoreLo16);
-    free(scoreHi16);
-    free(rowBias8);
-    free(rowSub16);
-    free(rowIndex);
-    free(hColumn);
-    free(eColumn);
-    free(columnScores);
+    delete simd;
 }
 
 void SwipeAligner::resize(size_t length) {
-    if (length <= capacity) {
+    if (length <= simd->capacity) {
         return;
     }
-    free(rowBias8);
-    free(rowSub16);
-    free(rowIndex);
-    free(hColumn);
-    free(eColumn);
-    capacity = length;
-    rowBias8 = malloc_simd_int(capacity * sizeof(simd_int));
-    rowSub16 = malloc_simd_int(capacity * sizeof(simd_int));
-    rowIndex = malloc_simd_int(capacity * sizeof(simd_int));
-    hColumn = malloc_simd_int((capacity + 1) * sizeof(simd_int));
-    eColumn = malloc_simd_int((capacity + 1) * sizeof(simd_int));
+    free(simd->queryBuf);
+    const size_t cap = std::max(length, simd->capacity * 2);
+    simd->capacity = cap;
+#ifdef SWIPE_USE_NEON
+    const size_t vecsPerRow = 5;
+#else
+    const size_t vecsPerRow = 7;
+#endif
+    simd->queryBuf = mem_align(ALIGN_INT, vecsPerRow * cap * sizeof(simd_int));
+    simd_int *p = static_cast<simd_int *>(simd->queryBuf);
+    simd->pssm8 = p;
+    p += 2 * cap;
+    simd->heColumn = reinterpret_cast<SwipeHePair *>(p);
+    p += 2 * cap;
+    simd->hColPrev = p;
+#ifndef SWIPE_USE_NEON
+    p += cap;
+    simd->rowBias8 = p;
+    p += cap;
+    simd->rowBias16 = p;
+#endif
 }
 
 void SwipeAligner::initQuery(const Sequence *q) {
     queryLength = q->L;
-    resize(static_cast<size_t>(queryLength) + 1);
-    query.assign(q->numSequence, q->numSequence + queryLength);
-    computeQueryBias(subMat, q, aaBiasCorrection, *biasTable, bias);
+    isProfile = Parameters::isEqualDbtype(q->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE);
+    resize(static_cast<size_t>(queryLength));
+
+    const bool gapsFitInt8 = (gapOpen <= 127 && gapExtend <= 127);
+    if (isProfile) {
+        startWord = gapsFitInt8 ? 0 : 1;
+        const int8_t *mat = q->getAlignmentProfile();
+        const int aaCount = static_cast<int>(Sequence::PROFILE_AA_SIZE);
+        for (int i = 0; i < queryLength; i++) {
+            int8_t scores[MAX_LETTERS] = {0};
+            for (int b = 0; b < aaCount; b++) {
+                scores[b] = mat[b * queryLength + i];
+            }
+            packScoreTable(scores, simd->pssm8[2 * i], simd->pssm8[2 * i + 1]);
+        }
+        return;
+    }
+
+    bias.assign(queryLength, 0);
     int minBias = 0;
-    for (int i = 0; i < queryLength; i++) {
-        minBias = std::min(minBias, static_cast<int>(bias[i]));
+    int maxBias = 0;
+    if (aaBiasCorrection) {
+        tmpBias.resize(queryLength);
+        SubstitutionMatrix::calcLocalAaBiasCorrection(subMat, q->numSequence, queryLength, tmpBias.data(), aaBiasCorrectionScale);
+        for (int i = 0; i < queryLength; i++) {
+            int8_t b = static_cast<int8_t>((tmpBias[i] < 0.0) ? tmpBias[i] - 0.5 : tmpBias[i] + 0.5);
+            bias[i] = b;
+            minBias = std::min(minBias, static_cast<int>(b));
+            maxBias = std::max(maxBias, static_cast<int>(b));
+        }
     }
-    byteBias = matrixBias - minBias;
-    for (int i = 0; i < queryLength; i++) {
-        rowBias8[i] = simdi8_set(static_cast<char>(bias[i] - minBias));
-        rowSub16[i] = simdi16_set(static_cast<short>(64 - bias[i]));
+
+    const bool pssmFitsInt8 = (minSub + minBias >= -128 && maxSub + maxBias <= 127);
+#ifdef SWIPE_USE_NEON
+    // On NEON, vld1q_u8_x2/vld1q_s8_x2 + vqtbl2 lets both 8-bit and 16-bit AA share the pre-baked PSSM path
+    if (!pssmFitsInt8) {
+        startWord = 2;
+        return;
     }
+    startWord = gapsFitInt8 ? 0 : 1;
+    for (int i = 0; i < queryLength; i++) {
+        const int qa = q->numSequence[i];
+        const int bi = bias[i];
+        int8_t scores[MAX_LETTERS] = {0};
+        for (int b = 0; b < alphabetSize; b++) {
+            scores[b] = static_cast<int8_t>(subMat->subMatrix[b][qa] + bi);
+        }
+        packScoreTable(scores, simd->pssm8[2 * i], simd->pssm8[2 * i + 1]);
+    }
+#else
+    if (minSub < -128 || maxSub > 127) {
+        startWord = 2;
+        return;
+    }
+    startWord = (pssmFitsInt8 && gapsFitInt8) ? 0 : 1;
+    simd->query.assign(q->numSequence, q->numSequence + queryLength);
+    simd->hasRowBias8 = false;
+    simd->hasRowBias16 = false;
+#endif
 }
 
-template <typename T>
-static inline void setLaneResult(s_align &a, int best, int column, int row, int overflowScore) {
-    a.score1 = best;
-    a.dbEndPos1 = (best == 0) ? -1 : column;
-    a.qEndPos1 = (best == 0) ? -1 : row;
-    a.word = (best >= overflowScore) ? ((sizeof(T) == 1) ? 1 : 2) : ((sizeof(T) == 1) ? 0 : 1);
-}
+// Unified single-pass Block-Max (B=32) K=2 kernel for both signed 8-bit and unshifted 16-bit.
+// Combines: fused vResetMask, AoS HE, exact S_min threshold, idle-lane sentinel, and sign-ext pssm8 reuse.
+template <typename T, bool UsePssm>
+void SwipeAligner::alignBlockMaxK2(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore) {
+    typedef SwipeOps<T> Op;
+    typedef typename Op::BlkT BlkT;
+    const int lanes = Op::LANES;
+    const int qLen = queryLength;
+    const simd_int *pssm = simd->pssm8;
+    SwipeHePair *heCol = simd->heColumn;
+    simd_int *hColPrev = simd->hColPrev;
+#ifndef SWIPE_USE_NEON
+    const unsigned char *rowLetters = simd->query.data();
+    const simd_int *rowBias = (sizeof(T) == 1) ? simd->rowBias8 : simd->rowBias16;
+    const simd_int *scoreLo = simd->scoreLo8;
+    const simd_int *scoreHi = simd->scoreHi8;
+    simd_int *colScores = simd->columnScores;
+#endif
 
-template <typename T>
-void SwipeAligner::alignFull(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments) {
-    typedef SwipeLanes<T> V;
-    int lanes = V::COUNT;
-    int qLen = queryLength;
-    const unsigned char *rowLetters = query.data();
-    const simd_int *rowBias = rowBias8;
-    const simd_int *scoreLo = (sizeof(T) == 1) ? scoreLo8 : scoreLo16;
-    const simd_int *scoreHi = (sizeof(T) == 1) ? scoreHi8 : scoreHi16;
-    simd_int vZero = simdi_setzero();
-    // 16 bit lanes subtract up to 192 from a saturated score
-    int overflowScore = (sizeof(T) == 2) ? V::MAX - 255 : V::MAX - byteBias;
+    const T initBest = static_cast<T>(Op::FLOOR + std::min(std::max(0, minScore - 1), Op::OVERFLOW_SCORE - Op::FLOOR - 1));
+    const simd_int vFloor = Op::set(Op::FLOOR);
+    const simd_int vZero = simdi_setzero();
+    const simd_int vGapO = Op::set(gapOpen);
+    const simd_int vGapE = Op::set(gapExtend);
+
     for (int i = 0; i < qLen; i++) {
-        hColumn[i] = vZero;
-        eColumn[i] = vZero;
-        rowIndex[i] = V::set(i);
+        heCol[i].h = vFloor;
+        heCol[i].e = vFloor;
     }
 
-    long laneTargetId[SWIPE_MAX_LANES];
-    int laneColumn[SWIPE_MAX_LANES];
-    int laneColumns[SWIPE_MAX_LANES];
-    int laneBest[SWIPE_MAX_LANES];
-    int laneBestColumn[SWIPE_MAX_LANES];
-    int laneBestRow[SWIPE_MAX_LANES];
+    long laneTargetId[Op::LANES];
+    int laneColumn[Op::LANES];
+    int laneColumns[Op::LANES];
+    int laneBestCol[Op::LANES];
+    int laneBestRow[Op::LANES];
+    T laneBest[Op::LANES];
     for (int l = 0; l < lanes; l++) {
         laneTargetId[l] = -1;
+        laneBest[l] = static_cast<T>(Op::OVERFLOW_SCORE); // idle-lane sentinel
     }
+
     size_t next = 0;
     int active = 0;
+    unsigned char letters[2][Op::LANES];
+    T colMax[2][Op::LANES];
+    BlkT colBlk[2][Op::LANES];
+    T resetMaskArr[Op::LANES];
+    LaneIdx idx[2];
 
-    // 16 bit lanes take two columns per pass
-    int columnCount = (sizeof(T) == 2) ? 2 : 1;
-    const simd_int *rowSub = rowSub16;
-    simd_int vGapO = V::set(gapOpen);
-    simd_int vGapE = V::set(gapExtend);
-    unsigned char letters[SWIPE_MAX_LANES];
-    T colMax[2][SWIPE_MAX_LANES];
-    T colPos[2][SWIPE_MAX_LANES];
-    // row bits above 16 of long queries
-    T colPosHigh[2][SWIPE_MAX_LANES];
-    bool finished[SWIPE_MAX_LANES];
     while (true) {
+        bool anyReset = false;
+        memset(resetMaskArr, 0, sizeof(resetMaskArr));
         for (int l = 0; l < lanes; l++) {
             while (laneTargetId[l] < 0 && next < ids.size()) {
                 size_t id = ids[next++];
                 if (targetLengths[id] <= 0) {
-                    setLaneResult<T>(alignments[id], 0, 0, qLen - 1, overflowScore);
                     continue;
                 }
                 laneTargetId[l] = static_cast<long>(id);
                 laneColumn[l] = 0;
                 laneColumns[l] = targetLengths[id];
-                laneBest[l] = 0;
-                laneBestColumn[l] = 0;
-                laneBestRow[l] = qLen - 1;
+                laneBest[l] = initBest;
+                laneBestCol[l] = -1;
+                laneBestRow[l] = -1;
                 active++;
-                for (int i = 0; i < qLen; i++) {
-                    setLaneValue<T>(hColumn + i, l, 0);
-                    setLaneValue<T>(eColumn + i, l, 0);
-                }
+                resetMaskArr[l] = static_cast<T>(-1);
+                anyReset = true;
             }
         }
         if (active == 0) {
             break;
         }
 
-        for (int c = 0; c < columnCount; c++) {
+        for (int c = 0; c < 2; c++) {
             for (int l = 0; l < lanes; l++) {
                 long id = laneTargetId[l];
-                int column = laneColumn[l] + c;
-                if (id < 0 || column >= laneColumns[l]) {
-                    letters[l] = 0;
-                } else {
-                    letters[l] = targets[id][column];
+                int col = laneColumn[l] + c;
+                letters[c][l] = (id < 0 || col >= laneColumns[l]) ? 0 : targets[id][col];
+            }
+            idx[c] = Op::getLaneIndices(letters[c]);
+#ifndef SWIPE_USE_NEON
+            if (!UsePssm) {
+                for (int a = 0; a < alphabetSize; a++) {
+                    colScores[c * alphabetSize + a] = Op::lookupPair(scoreLo[a], scoreHi[a], idx[c]);
                 }
             }
-            simd_int indexLo, indexHi;
-            getLaneIndices<T>(letters, indexLo, indexHi);
-            for (int a = 0; a < alphabetSize; a++) {
-                columnScores[c * alphabetSize + a] = computeLaneScores(scoreLo[a], scoreHi[a], indexLo, indexHi);
-            }
+#endif
         }
-        simd_int vColMax[2] = {vZero, vZero};
-        simd_int vColPos[2] = {vZero, vZero};
-        simd_int vColPosHigh[2] = {vZero, vZero};
-        if (sizeof(T) == 2) {
-            const simd_int *W1 = columnScores + alphabetSize;
-            simd_int vHd0 = vZero;
-            simd_int vHd1 = vZero;
-            simd_int vF0 = vZero;
-            simd_int vF1 = vZero;
-            for (int i = 0; i < qLen; i++) {
-                simd_int rs = rowSub[i];
-                simd_int e = eColumn[i];
-                simd_int hl = hColumn[i];
-                // next F from H before F
-                simd_int hBeforeF0 = simdi16_max(simdui16_subs(simdi16_adds(vHd0, columnScores[rowLetters[i]]), rs), e);
-                simd_int h0 = simdi16_max(hBeforeF0, vF0);
-                simd_int e1 = simdi16_max(simdui16_subs(e, vGapE), simdui16_subs(h0, vGapO));
-                vF0 = simdi16_max(simdui16_subs(vF0, vGapE), simdui16_subs(hBeforeF0, vGapO));
-                simd_int hBeforeF1 = simdi16_max(simdui16_subs(simdi16_adds(vHd1, W1[rowLetters[i]]), rs), e1);
-                simd_int h1 = simdi16_max(hBeforeF1, vF1);
-                eColumn[i] = simdi16_max(simdui16_subs(e1, vGapE), simdui16_subs(h1, vGapO));
-                vF1 = simdi16_max(simdui16_subs(vF1, vGapE), simdui16_subs(hBeforeF1, vGapO));
+
+        const simd_int vResetMask = anyReset ? simdi_loadu(reinterpret_cast<const simd_int *>(resetMaskArr)) : vZero;
+        const simd_int vLaneBest = simdi_loadu(reinterpret_cast<const simd_int *>(laneBest));
+        simd_int vColMax0 = vLaneBest, vColMax1 = vLaneBest;
+        simd_int vColBlk0 = vZero, vColBlk1 = vZero;
+        simd_int vHd0 = vFloor, vHd1 = vFloor, vF0 = vFloor, vF1 = vFloor;
+#ifndef SWIPE_USE_NEON
+        const simd_int *W0 = colScores;
+        const simd_int *W1 = colScores + alphabetSize;
+#endif
+        const LaneIdx idx0 = idx[0], idx1 = idx[1];
+
+        for (int blk = 0, b0 = 0; b0 < qLen; blk++, b0 += SWIPE_BLOCK_ROWS) {
+            const int b1 = std::min(b0 + SWIPE_BLOCK_ROWS, qLen);
+            simd_int vBlkMax0 = vFloor, vBlkMax1 = vFloor;
+            for (int i = b0; i < b1; i++) {
+                simd_int s0, s1;
+#ifdef SWIPE_USE_NEON
+                Op::lookupPssm2(pssm + 2 * i, idx0, idx1, s0, s1);
+#else
+                if (UsePssm) {
+                    Op::lookupPssm2(pssm + 2 * i, idx0, idx1, s0, s1);
+                } else {
+                    const unsigned char qChar = rowLetters[i];
+                    const simd_int rb = rowBias[i];
+                    s0 = Op::addBias(W0[qChar], rb);
+                    s1 = Op::addBias(W1[qChar], rb);
+                }
+#endif
+                simd_int e = heCol[i].e;
+                simd_int hl = heCol[i].h;
+                if (anyReset) {
+                    e = simdi8_blend(e, vFloor, vResetMask);
+                    hl = simdi8_blend(hl, vFloor, vResetMask);
+                }
+                simd_int hBF0 = Op::max(Op::adds(vHd0, s0), e);
+                simd_int h0 = Op::max(hBF0, vF0);
+                simd_int e1 = Op::max(Op::gapSubs(e, vGapE), Op::gapSubs(h0, vGapO));
+                vF0 = Op::max(Op::gapSubs(vF0, vGapE), Op::gapSubs(hBF0, vGapO));
+
+                simd_int hBF1 = Op::max(Op::adds(vHd1, s1), e1);
+                simd_int h1 = Op::max(hBF1, vF1);
+                heCol[i].e = Op::max(Op::gapSubs(e1, vGapE), Op::gapSubs(h1, vGapO));
+                heCol[i].h = h1;
+                hColPrev[i] = h0;
+                vF1 = Op::max(Op::gapSubs(vF1, vGapE), Op::gapSubs(hBF1, vGapO));
+
                 vHd0 = hl;
                 vHd1 = h0;
-                hColumn[i] = h1;
-                simd_int gt0 = V::gt(h0, vColMax[0]);
-                simd_int gt1 = V::gt(h1, vColMax[1]);
-                vColPos[0] = simdi8_blend(vColPos[0], rowIndex[i], gt0);
-                vColMax[0] = V::max(vColMax[0], h0);
-                vColPos[1] = simdi8_blend(vColPos[1], rowIndex[i], gt1);
-                vColMax[1] = V::max(vColMax[1], h1);
-                if (qLen > 65536) {
-                    simd_int high = V::set(i >> 16);
-                    vColPosHigh[0] = simdi8_blend(vColPosHigh[0], high, gt0);
-                    vColPosHigh[1] = simdi8_blend(vColPosHigh[1], high, gt1);
-                }
+                vBlkMax0 = Op::max(vBlkMax0, h0);
+                vBlkMax1 = Op::max(vBlkMax1, h1);
             }
-        } else {
-            const simd_int *W = columnScores;
-            simd_int vBias = V::set(byteBias);
-            simd_int vHd = vZero;
-            simd_int vF = vZero;
-            for (int i = 0; i < qLen; i++) {
-                simd_int s = V::adds(W[rowLetters[i]], rowBias[i]);
-                simd_int e = eColumn[i];
-                // next F from H before F
-                simd_int hBeforeF = V::max(V::addScore(vHd, s, vBias), e);
-                simd_int h = V::max(hBeforeF, vF);
-                vHd = hColumn[i];
-                hColumn[i] = h;
-                simd_int colMax = V::max(vColMax[0], h);
-                vColPos[0] = simdi8_blend(rowIndex[i], vColPos[0], V::eq(colMax, vColMax[0]));
-                vColMax[0] = colMax;
-                eColumn[i] = V::max(V::subs(e, vGapE), V::subs(h, vGapO));
-                vF = V::max(V::subs(vF, vGapE), V::subs(hBeforeF, vGapO));
-            }
+            const simd_int vBlkId = Op::set(blk);
+            vColBlk0 = simdi8_blend(vColBlk0, vBlkId, Op::gt(vBlkMax0, vColMax0));
+            vColMax0 = Op::max(vColMax0, vBlkMax0);
+            vColBlk1 = simdi8_blend(vColBlk1, vBlkId, Op::gt(vBlkMax1, vColMax1));
+            vColMax1 = Op::max(vColMax1, vBlkMax1);
         }
-        for (int c = 0; c < columnCount; c++) {
-            simdi_storeu((simd_int *) colMax[c], vColMax[c]);
-            simdi_storeu((simd_int *) colPos[c], vColPos[c]);
-            if (sizeof(T) == 2 && qLen > 65536) {
-                simdi_storeu((simd_int *) colPosHigh[c], vColPosHigh[c]);
-            }
+
+        const bool imp0 = !simd_eq_all(vColMax0, vLaneBest);
+        const bool imp1 = !simd_eq_all(vColMax1, vLaneBest);
+        if (imp0) {
+            simdi_storeu(reinterpret_cast<simd_int *>(colMax[0]), vColMax0);
+            simdi_storeu(reinterpret_cast<simd_int *>(colBlk[0]), vColBlk0);
         }
-        // skip the second column after a target ends
-        for (int l = 0; l < lanes; l++) {
-            finished[l] = (laneTargetId[l] < 0);
+        if (imp1) {
+            simdi_storeu(reinterpret_cast<simd_int *>(colMax[1]), vColMax1);
+            simdi_storeu(reinterpret_cast<simd_int *>(colBlk[1]), vColBlk1);
         }
-        for (int c = 0; c < columnCount; c++) {
+
+        for (int c = 0; c < 2; c++) {
+            const bool imp = (c == 0) ? imp0 : imp1;
             for (int l = 0; l < lanes; l++) {
-                if (finished[l]) {
+                if (laneTargetId[l] < 0) {
                     continue;
                 }
-                if (colMax[c][l] > laneBest[l]) {
-                    laneBest[l] = colMax[c][l];
-                    laneBestColumn[l] = laneColumn[l];
-                    if (sizeof(T) == 2) {
-                        laneBestRow[l] = static_cast<int>(static_cast<uint16_t>(colPos[c][l])
-                            | (qLen > 65536 ? (static_cast<uint32_t>(static_cast<uint16_t>(colPosHigh[c][l])) << 16) : 0));
-                    } else {
-                        int row = static_cast<uint8_t>(colPos[c][l]);
-                        while (row < qLen && getLaneValue<T>(hColumn + row, l) != colMax[c][l]) {
-                            row += 256;
+                if (imp && colMax[c][l] > laneBest[l]) {
+                    const T cm = colMax[c][l];
+                    laneBest[l] = cm;
+                    laneBestCol[l] = laneColumn[l];
+                    if (cm < Op::OVERFLOW_SCORE) {
+                        int blk = static_cast<int>(colBlk[c][l]);
+                        int found = -1;
+                        while (blk * SWIPE_BLOCK_ROWS < qLen && found < 0) {
+                            const int r0 = blk * SWIPE_BLOCK_ROWS;
+                            const int r1 = std::min(r0 + SWIPE_BLOCK_ROWS, qLen);
+                            for (int r = r0; r < r1; r++) {
+                                const T hv = (c == 0)
+                                    ? getLaneValue<T>(hColPrev + r, l)
+                                    : getLaneValue<T>(&heCol[r].h, l);
+                                if (hv == cm) {
+                                    found = r;
+                                    break;
+                                }
+                            }
+                            blk += Op::BLK_WRAP;
                         }
-                        laneBestRow[l] = row;
+                        laneBestRow[l] = found;
                     }
                 }
                 laneColumn[l]++;
-                if (laneColumn[l] == laneColumns[l] || laneBest[l] >= overflowScore) {
-                    setLaneResult<T>(alignments[laneTargetId[l]], laneBest[l], laneBestColumn[l], laneBestRow[l], overflowScore);
+                if (laneColumn[l] == laneColumns[l] || laneBest[l] >= Op::OVERFLOW_SCORE) {
+                    s_align &a = alignments[laneTargetId[l]];
+                    const int score = (laneBestCol[l] < 0) ? 0 : (static_cast<int>(laneBest[l]) - Op::FLOOR);
+                    a.score1 = score;
+                    a.dbEndPos1 = (score == 0) ? -1 : laneBestCol[l];
+                    a.qEndPos1 = (score == 0) ? -1 : laneBestRow[l];
+                    a.word = (laneBest[l] >= Op::OVERFLOW_SCORE) ? (Op::WORD + 1) : Op::WORD;
                     laneTargetId[l] = -1;
+                    laneBest[l] = static_cast<T>(Op::OVERFLOW_SCORE);
                     active--;
-                    finished[l] = true;
                 }
             }
         }
     }
 }
 
-static void clearSwipeAlign(s_align &a) {
-    a.qStartPos1 = -1;
-    a.dbStartPos1 = -1;
-    a.ref_end2 = -1;
-    a.score2 = 0;
-    a.cigar = NULL;
-    a.cigarLen = 0;
-    a.identicalAACnt = 0;
-}
+void SwipeAligner::alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore) {
+    s_align init = {};
+    init.qStartPos1 = -1;
+    init.dbStartPos1 = -1;
+    init.qEndPos1 = -1;
+    init.dbEndPos1 = -1;
+    init.ref_end2 = -1;
+    init.word = startWord;
+    std::fill_n(alignments, count, init);
 
-struct CompareTargetLength {
-    const int *targetLengths;
-
-    bool operator()(size_t a, size_t b) const {
-        return (targetLengths[a] != targetLengths[b]) ? targetLengths[a] > targetLengths[b] : a < b;
-    }
-};
-
-void SwipeAligner::alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments) {
-    for (size_t i = 0; i < count; i++) {
-        alignments[i].score1 = 0;
-        clearSwipeAlign(alignments[i]);
-    }
-    // 8 bit first, then 16 bit, longest targets first
-    for (int word = 0; word < 2; word++) {
+    for (int word = startWord; word < 2; word++) {
         targetIds.clear();
         for (size_t i = 0; i < count; i++) {
             if (alignments[i].word == word) {
@@ -446,12 +548,44 @@ void SwipeAligner::alignForward(size_t count, const unsigned char *const *target
         if (targetIds.empty()) {
             continue;
         }
-        CompareTargetLength compare = { targetLengths };
-        SORT_SERIAL(targetIds.begin(), targetIds.end(), compare);
+        const size_t lanes = static_cast<size_t>((word == 0) ? SwipeOps<int8_t>::LANES : SwipeOps<int16_t>::LANES);
+        if (targetIds.size() > lanes) {
+            SORT_SERIAL(targetIds.begin(), targetIds.end(), [targetLengths](size_t a, size_t b) {
+                return targetLengths[a] > targetLengths[b];
+            });
+        }
         if (word == 0) {
-            alignFull<uint8_t>(targetIds, targets, targetLengths, alignments);
+#ifdef SWIPE_USE_NEON
+            alignBlockMaxK2<int8_t, true>(targetIds, targets, targetLengths, alignments, minScore);
+#else
+            if (isProfile) {
+                alignBlockMaxK2<int8_t, true>(targetIds, targets, targetLengths, alignments, minScore);
+            } else {
+                if (!simd->hasRowBias8) {
+                    for (int i = 0; i < queryLength; i++) {
+                        simd->rowBias8[i] = simdi8_set(static_cast<char>(bias[i]));
+                    }
+                    simd->hasRowBias8 = true;
+                }
+                alignBlockMaxK2<int8_t, false>(targetIds, targets, targetLengths, alignments, minScore);
+            }
+#endif
         } else {
-            alignFull<int16_t>(targetIds, targets, targetLengths, alignments);
+#ifdef SWIPE_USE_NEON
+            alignBlockMaxK2<int16_t, true>(targetIds, targets, targetLengths, alignments, minScore);
+#else
+            if (isProfile) {
+                alignBlockMaxK2<int16_t, true>(targetIds, targets, targetLengths, alignments, minScore);
+            } else {
+                if (!simd->hasRowBias16) {
+                    for (int i = 0; i < queryLength; i++) {
+                        simd->rowBias16[i] = simdi16_set(static_cast<short>(bias[i]));
+                    }
+                    simd->hasRowBias16 = true;
+                }
+                alignBlockMaxK2<int16_t, false>(targetIds, targets, targetLengths, alignments, minScore);
+            }
+#endif
         }
     }
 }

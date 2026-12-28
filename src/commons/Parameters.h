@@ -299,10 +299,6 @@ public:
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
 
-    // aligner mode
-    static const int ALIGNER_MODE_FARRAR = 0;
-    static const int ALIGNER_MODE_SWIPE = 1;
-
     // rescorediagonal
     static const int RESCORE_MODE_HAMMING = 0;
     static const int RESCORE_MODE_SUBSTITUTION = 1;
@@ -602,7 +598,6 @@ public:
     float countTableScale;
     bool includeAdjacency;
     int adjIteration;
-    int alignerMode;
     bool clustHash;
     int linclustVersion;
     int clusterVersion;
@@ -971,7 +966,6 @@ public:
     PARAMETER(PARAM_NUM_COUNTS)
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
-    PARAMETER(PARAM_ALIGNER_MODE)
     PARAMETER(PARAM_USE_PARALLELISM)
     PARAMETER(PARAM_NEED_WRITEBUFFER)
     PARAMETER(PARAM_CLUST_HASH)

@@ -157,6 +157,8 @@ public:
     result_t getSWResult(Sequence* dbSeq, const int diagonal, bool isReverse, const int covMode, const float covThr, const double evalThr,
                          unsigned int alignmentMode, unsigned int seqIdMode, bool isIdentical, bool wrappedScoring=false, const s_align *forward=NULL);
 
+    static result_t scoreOnlyResult(DBKeyType dbKey, int origQueryLen, int dbLen, bool isReverse, const s_align &alignment, EvalueComputation *evaluer);
+
     // need for sorting the results
     static bool compareHits(const result_t &first, const result_t &second) {
         if (first.eval != second.eval) {
