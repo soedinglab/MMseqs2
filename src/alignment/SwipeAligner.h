@@ -7,9 +7,6 @@
 #include <cstdint>
 #include <vector>
 
-class BaseMatrix;
-class Sequence;
-
 // SWIPE: one query (sequence or HMM profile) against one target per SIMD lane
 class SwipeAligner {
 public:
@@ -24,18 +21,16 @@ public:
     void initQuery(const Sequence *query);
 
     // Computes forward Smith-Waterman score and end position for `count` targets.
-    // Hits with score < minScore may skip exact end-position recovery (always returned with score < minScore).
     // Sets alignments[i].word = 0 (8-bit), 1 (16-bit), or 2 (overflowed 16-bit -> caller falls back to SSW).
-    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore = 0);
+    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
 
 private:
     struct SimdData;
 
     template <typename T, bool UsePssm>
-    void alignBlockMaxK2(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, int minScore);
+    void alignBlockMaxK2(const std::vector<size_t> &ids, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
 
     BaseMatrix *subMat;
-    int alphabetSize;
     bool aaBiasCorrection;
     float aaBiasCorrectionScale;
     int gapOpen;
@@ -49,11 +44,8 @@ private:
 
     std::vector<int8_t> bias;
     std::vector<float> tmpBias;
-
-    SimdData *simd;
     std::vector<size_t> targetIds;
-
-    void resize(size_t length);
+    SimdData *simd;
 };
 
 #endif

@@ -325,7 +325,7 @@ void createQueryProfile(ProfileT *profile, const int8_t *query_sequence, const i
 						*t++ = bias;
 					} else {
 						const int q = query_sequence[j + offset];
-						const int cb = composition_bias[j + offset];
+						const float cb = composition_bias[j + offset];
 						*t++ = mat[nt * aaSize + q] + cb + bias;
 					}
 				} if (type == SmithWaterman::PROFILE) {

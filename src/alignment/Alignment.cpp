@@ -18,6 +18,18 @@
 #include <omp.h>
 #endif
 
+static Matcher::result_t scoreOnlyResult(DBKeyType dbKey, int origQueryLen, int dbLen, bool isReverse,
+                                         const s_align &aln, double evalue, EvalueComputation &evaluer) {
+    const unsigned int noPos = static_cast<unsigned int>(-1);
+    const unsigned int qEnd = aln.qEndPos1;
+    const unsigned int dbEnd = aln.dbEndPos1;
+    const unsigned int alnLen = Matcher::computeAlnLength(noPos, qEnd, noPos, dbEnd);
+    const float seqId = Matcher::estimateSeqIdByScorePerCol(aln.score1, std::max(qEnd, 1u), std::max(dbEnd, 1u));
+    const int bitScore = static_cast<int>(evaluer.computeBitScore(aln.score1) + 0.5);
+    return Matcher::result_t(dbKey, bitScore, 0.0f, 0.0f, seqId, evalue, alnLen, noPos, qEnd, origQueryLen,
+                             isReverse ? dbEnd : noPos, isReverse ? noPos : dbEnd, dbLen, "");
+}
+
 Alignment::Alignment(const std::string &querySeqDB, const std::string &targetSeqDB,
                      const std::string &prefDB, const std::string &prefDBIndex,
                      const std::string &outDB, const std::string &outDBIndex, const Parameters &par, const bool lcaAlign) :
@@ -262,15 +274,14 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
     }
 
     EvalueComputation evaluer(tdbr->getAminoAcidDBSize(), this->m, gapOpen, gapExtend);
-    const bool isQueryAA = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS);
-    const bool isQueryProfile = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
     const size_t minSwipeBatch = SwipeAligner::minBatchSize();
     const bool isSwipeEnabled = (SwipeAligner::isSupported()
                                  && wrappedScoring == false && gapOpen >= gapExtend
                                  && gapOpen <= INT8_MAX && gapExtend <= INT8_MAX
                                  && m->alphabetSize <= SwipeAligner::MAX_LETTERS
                                  && maxAccept >= minSwipeBatch && maxReject >= minSwipeBatch
-                                 && (isQueryAA || isQueryProfile)
+                                 && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)
+                                     || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE))
                                  && Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_AMINO_ACIDS));
 
     size_t totalMemory = Util::getTotalSystemMemory();
@@ -326,7 +337,6 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                 bool isReverse;
                 bool isIdentity;
                 bool canCov;
-                size_t swipeIdx;
             };
             std::vector<ChunkHit> chunkHits;
             std::vector<unsigned char> swipeSequences;
@@ -364,29 +374,19 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                     }
 
                     qSeq.mapSequence(qId, queryDbKey, querySeqData, queryLen);
-                    if (swipeAligner == NULL) {
-                        matcher.initQuery(&qSeq);
-                    }
                 }
 
                 // parse the prefiltering list and calculate a Smith-Waterman alignment for each sequence in the list
                 size_t passedNum = 0;
                 unsigned int rejected = 0;
                 bool swipeQueryInit = false;
-                bool matcherQueryInit = (swipeAligner == NULL);
-                int exactSMin = 0;
-                if (swipeAligner != NULL && *data != '\0' && evalThr > 0.0 && evaluer.computeEvalue(0, origQueryLen) > evalThr) {
-                    int s = std::max(1, evaluer.minScore(evalThr, origQueryLen));
-                    while (s > 1 && evaluer.computeEvalue(s - 1, origQueryLen) <= evalThr) s--;
-                    while (s < 1000000 && evaluer.computeEvalue(s, origQueryLen) > evalThr) s++;
-                    exactSMin = s;
-                }
+                bool matcherQueryInit = false;
                 while (*data != '\0' && passedNum < maxAccept && rejected < maxReject) {
                     const size_t remBudget = std::min<size_t>(maxAccept - passedNum, maxReject - rejected);
                     const size_t maxBatch = (swipeAligner != NULL && remBudget >= minSwipeBatch) ? std::min<size_t>(512, remBudget) : 1;
                     chunkHits.clear();
-                    swipeSequences.clear();
-                    swipeLengths.clear();
+                    size_t swipeCount = 0;
+                    size_t swipeTotalLen = 0;
                     for (; *data != '\0' && chunkHits.size() < maxBatch; ) {
                         Util::parseKey(data, buffer);
                         const DBKeyType dbKey = Util::fast_atoi<DBKeyType>(buffer);
@@ -405,49 +405,44 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                             Debug(Debug::ERROR) << "Sequence " << dbKey << " is required in the prefiltering, but is not contained in the target sequence database!\nPlease check your database.\n";
                             EXIT(EXIT_FAILURE);
                         }
+                        const size_t dbLen = tdbr->getSeqLen(dbId);
                         const bool isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
-                        const bool canCov = Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(tdbr->getSeqLen(dbId)));
-                        chunkHits.push_back({dbKey, dbId, diagonal, isReverse, isIdentity, canCov, SIZE_MAX});
+                        const bool canCov = Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(dbLen));
+                        if (canCov && isIdentity == false) {
+                            swipeCount++;
+                            swipeTotalLen += dbLen;
+                        }
+                        chunkHits.push_back({dbKey, dbId, diagonal, isReverse, isIdentity, canCov});
                     }
 
-                    if (swipeAligner != NULL) {
-                        size_t swipeCount = 0;
+                    const bool hasSwipe = (swipeAligner != NULL && swipeCount >= minSwipeBatch);
+                    if (hasSwipe) {
+                        swipeSequences.clear();
+                        swipeSequences.reserve(swipeTotalLen);
+                        swipeLengths.clear();
+                        swipeAlignments.resize(swipeCount);
+                        swipeTargets.resize(swipeCount);
                         for (size_t h = 0; h < chunkHits.size(); h++) {
                             if (chunkHits[h].canCov && chunkHits[h].isIdentity == false) {
-                                swipeCount++;
+                                const size_t dbId = chunkHits[h].dbId;
+                                dbSeq.mapSequence(dbId, chunkHits[h].dbKey, tdbr->getData(dbId, thread_idx), tdbr->getSeqLen(dbId));
+                                swipeSequences.insert(swipeSequences.end(), dbSeq.numSequence, dbSeq.numSequence + dbSeq.L);
+                                swipeLengths.push_back(dbSeq.L);
                             }
                         }
-                        if (swipeCount >= minSwipeBatch) {
-                            swipeAlignments.resize(swipeCount);
-                            swipeTargets.resize(swipeCount);
-                            size_t idx = 0;
-                            for (size_t h = 0; h < chunkHits.size(); h++) {
-                                if (chunkHits[h].canCov && chunkHits[h].isIdentity == false) {
-                                    const size_t dbId = chunkHits[h].dbId;
-                                    char *tSeqData = tdbr->getData(dbId, thread_idx);
-                                    if (tSeqData == NULL) {
-                                        Debug(Debug::ERROR) << "Sequence " << chunkHits[h].dbKey << " is required in the prefiltering, but is not contained in the target sequence database!\nPlease check your database.\n";
-                                        EXIT(EXIT_FAILURE);
-                                    }
-                                    dbSeq.mapSequence(dbId, chunkHits[h].dbKey, tSeqData, tdbr->getSeqLen(dbId));
-                                    chunkHits[h].swipeIdx = idx++;
-                                    swipeSequences.insert(swipeSequences.end(), dbSeq.numSequence, dbSeq.numSequence + dbSeq.L);
-                                    swipeLengths.push_back(dbSeq.L);
-                                }
-                            }
-                            if (swipeQueryInit == false) {
-                                swipeAligner->initQuery(&qSeq);
-                                swipeQueryInit = true;
-                            }
-                            size_t off = 0;
-                            for (size_t k = 0; k < swipeCount; k++) {
-                                swipeTargets[k] = swipeSequences.data() + off;
-                                off += static_cast<size_t>(swipeLengths[k]);
-                            }
-                            swipeAligner->alignForward(swipeCount, swipeTargets.data(), swipeLengths.data(), swipeAlignments.data(), exactSMin);
+                        if (swipeQueryInit == false) {
+                            swipeAligner->initQuery(&qSeq);
+                            swipeQueryInit = true;
                         }
+                        size_t off = 0;
+                        for (size_t k = 0; k < swipeCount; k++) {
+                            swipeTargets[k] = swipeSequences.data() + off;
+                            off += static_cast<size_t>(swipeLengths[k]);
+                        }
+                        swipeAligner->alignForward(swipeCount, swipeTargets.data(), swipeLengths.data(), swipeAlignments.data());
                     }
 
+                    size_t swipeIdx = 0;
                     for (size_t h = 0; h < chunkHits.size(); h++) {
                         const ChunkHit &ch = chunkHits[h];
                         // check if the sequences could pass the coverage threshold
@@ -456,26 +451,26 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                             continue;
                         }
 
-                        const s_align *forward = (ch.swipeIdx != SIZE_MAX && swipeAlignments[ch.swipeIdx].word < 2)
-                                                 ? &swipeAlignments[ch.swipeIdx] : NULL;
-                        // Fast-reject non-identity SWIPE hits below exact E-value score threshold
-                        if (forward != NULL && ch.isIdentity == false && static_cast<int>(forward->score1) < exactSMin) {
-                            alignmentsNum++;
-                            rejected++;
-                            continue;
+                        const s_align *forward = (hasSwipe && ch.isIdentity == false) ? &swipeAlignments[swipeIdx++] : NULL;
+                        if (forward != NULL && forward->word >= 2) {
+                            forward = NULL;
+                        }
+                        double swipeEvalue = 0.0;
+                        if (forward != NULL) {
+                            swipeEvalue = evaluer.computeEvalue(forward->score1, origQueryLen);
+                            if (swipeEvalue > evalThr) {
+                                alignmentsNum++;
+                                rejected++;
+                                continue;
+                            }
                         }
 
                         // calculate Smith-Waterman alignment
                         Matcher::result_t res;
-                        if (forward != NULL && ch.isIdentity == false && swMode == Matcher::SCORE_ONLY) {
-                            res = Matcher::scoreOnlyResult(ch.dbKey, origQueryLen, swipeLengths[ch.swipeIdx], ch.isReverse, *forward, &evaluer);
+                        if (forward != NULL && swMode == Matcher::SCORE_ONLY) {
+                            res = scoreOnlyResult(ch.dbKey, origQueryLen, swipeLengths[swipeIdx - 1], ch.isReverse, *forward, swipeEvalue, evaluer);
                         } else {
-                            char *dbSeqData = tdbr->getData(ch.dbId, thread_idx);
-                            if (dbSeqData == NULL) {
-                                Debug(Debug::ERROR) << "Sequence " << ch.dbKey << " is required in the prefiltering, but is not contained in the target sequence database!\nPlease check your database.\n";
-                                EXIT(EXIT_FAILURE);
-                            }
-                            dbSeq.mapSequence(ch.dbId, ch.dbKey, dbSeqData, tdbr->getSeqLen(ch.dbId));
+                            dbSeq.mapSequence(ch.dbId, ch.dbKey, tdbr->getData(ch.dbId, thread_idx), tdbr->getSeqLen(ch.dbId));
                             if (matcherQueryInit == false) {
                                 matcher.initQuery(&qSeq);
                                 matcherQueryInit = true;
@@ -503,11 +498,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                     }
                 }
 
-                if (altAlignment > 0 && realign == false && wrappedScoring == false && swResults.empty() == false) {
-                    if (matcherQueryInit == false) {
-                        matcher.initQuery(&qSeq);
-                        matcherQueryInit = true;
-                    }
+                if (altAlignment > 0 && realign == false && wrappedScoring == false) {
                     computeAlternativeAlignment(queryDbKey, dbSeq, swResults, matcher, covThr, evalThr, swMode, thread_idx);
                 }
 
