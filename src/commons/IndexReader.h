@@ -18,14 +18,19 @@ public:
             unsigned int databaseType = SEQUENCES | HEADERS,
             unsigned int preloadMode = false,
             int dataMode = DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA,
-            std::string failSuffix = ""
-    ) : sequenceReader(NULL), index(NULL) {
-        int targetDbtype = FileUtil::parseDbType(dataName.c_str());
+            std::string failSuffix = "",
+            DBReader<DBKeyType> *sharedIndex = NULL
+    ) : sequenceReader(NULL), index(sharedIndex), ownIndex(sharedIndex == NULL) {
+        int targetDbtype = (ownIndex == false) ? Parameters::DBTYPE_INDEX_DB : FileUtil::parseDbType(dataName.c_str());
         if (Parameters::isEqualDbtype(targetDbtype, Parameters::DBTYPE_INDEX_DB)) {
-            index = new DBReader<DBKeyType>(dataName.c_str(), (dataName + ".index").c_str(), 1, DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_INDEX);
-            index->open(DBReader<DBKeyType>::NOSORT);
+            if (ownIndex) {
+                index = new DBReader<DBKeyType>(dataName.c_str(), (dataName + ".index").c_str(), 1, DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_INDEX);
+                index->open(DBReader<DBKeyType>::NOSORT);
+            }
             if (PrefilteringIndexReader::checkIfIndexFile(index)) {
-                PrefilteringIndexReader::printSummary(index);
+                if (ownIndex) {
+                    PrefilteringIndexReader::printSummary(index);
+                }
                 PrefilteringIndexData data = PrefilteringIndexReader::getMetadata(index);
                 seqType = data.seqType;
                 bool touchIndex = preloadMode & PRELOAD_INDEX;
@@ -67,30 +72,36 @@ public:
                 seqType = Parameters::DBTYPE_INDEX_DB;
             } else {
                 Debug(Debug::WARNING) << "Outdated index version. Please recompute with 'createindex'!\n";
-                index->close();
-                delete index;
+                if (ownIndex) {
+                    index->close();
+                    delete index;
+                }
                 index = NULL;
             }
         }
 
         if (sequenceReader == NULL) {
+            std::string baseName = dataName;
+            if (Parameters::isEqualDbtype(targetDbtype, Parameters::DBTYPE_INDEX_DB)) {
+                baseName = PrefilteringIndexReader::dbPathWithoutIndex(dataName);
+            }
             if((databaseType & USER_SELECT) == false && failSuffix == "" ){
                 if (databaseType & HEADERS) {
                     failSuffix = "_h";
                 } else if (databaseType & SRC_HEADERS) {
                     failSuffix = "_seq_h";
-                    if(FileUtil::fileExists((dataName + "_seq_h.dbtype").c_str())==false){
+                    if(FileUtil::fileExists((baseName + "_seq_h.dbtype").c_str())==false){
                         failSuffix = "_h";
                     }
                 } else if (databaseType & SRC_SEQUENCES) {
                     failSuffix = "_seq";
-                    if(FileUtil::fileExists((dataName + "_seq.dbtype").c_str())==false){
+                    if(FileUtil::fileExists((baseName + "_seq.dbtype").c_str())==false){
                         failSuffix = "";
                     }
                 } else if (databaseType & SEQUENCES) {
                     failSuffix = "";
                 } else if (databaseType & ALIGNMENTS) {
-                    if(FileUtil::fileExists((dataName + "_clu.dbtype").c_str())){
+                    if(FileUtil::fileExists((baseName + "_clu.dbtype").c_str())){
                         failSuffix = "_clu";
                     }else{
                         failSuffix = "_aln";
@@ -98,7 +109,7 @@ public:
                 }
             }
             sequenceReader = new DBReader<DBKeyType>(
-                    (dataName + failSuffix).c_str(), (dataName + failSuffix + ".index").c_str(),
+                    (baseName + failSuffix).c_str(), (baseName + failSuffix + ".index").c_str(),
                     threads, dataMode
             );
             sequenceReader->open(DBReader<DBKeyType>::NOSORT);
@@ -131,7 +142,7 @@ public:
             delete sequenceReader;
         }
 
-        if (index != NULL) {
+        if (index != NULL && ownIndex) {
             index->close();
             delete index;
         }
@@ -142,6 +153,7 @@ public:
 
 private:
     int seqType;
+    bool ownIndex;
 };
 
 #endif

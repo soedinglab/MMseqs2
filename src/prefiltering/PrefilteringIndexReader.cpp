@@ -315,12 +315,18 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
 
 DBReader<DBKeyType> *PrefilteringIndexReader::openNewHeaderReader(DBReader<DBKeyType>*dbr, unsigned int dataIdx, unsigned int indexIdx, int threads,  bool touchIndex, bool touchData) {
     size_t indexId = dbr->getId(indexIdx);
+    if (indexId == DB_ENTRY_NOT_FOUND) {
+        return NULL;
+    }
     char *indexData = dbr->getData(indexId, 0);
     if (touchIndex) {
         dbr->touchData(indexId);
     }
 
     size_t dataId = dbr->getId(dataIdx);
+    if (dataId == DB_ENTRY_NOT_FOUND) {
+        return NULL;
+    }
     char *data = dbr->getData(dataId, 0);
 
     size_t currDataOffset = dbr->getOffset(dataId);
@@ -340,6 +346,9 @@ DBReader<DBKeyType> *PrefilteringIndexReader::openNewHeaderReader(DBReader<DBKey
 
 DBReader<DBKeyType> *PrefilteringIndexReader::openNewReader(DBReader<DBKeyType>*dbr, unsigned int dataIdx, unsigned int indexIdx, bool includeData, int threads, bool touchIndex, bool touchData) {
     size_t id = dbr->getId(indexIdx);
+    if (id == DB_ENTRY_NOT_FOUND) {
+        return NULL;
+    }
     char *data = dbr->getDataUncompressed(id);
     if (touchIndex) {
         dbr->touchData(id);

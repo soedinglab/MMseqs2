@@ -109,9 +109,12 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                                      IndexReader::SRC_SEQUENCES,
                                      (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
         cReader = cReaderIdx->sequenceReader;
+        DBReader<DBKeyType> *sharedIndex = (par.db2 == par.db4) ? cReaderIdx->index : NULL;
         resultBcReaderIdx = new IndexReader(par.db4, par.threads,
                                             IndexReader::ALIGNMENTS,
-                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
+                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                            DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA, "",
+                                            sharedIndex);
         resultBcReader = resultBcReaderIdx->sequenceReader;
     } else {
         cReader = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
@@ -449,17 +452,17 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     if (evaluer != NULL) {
         delete evaluer;
     }
-    if (cReaderIdx == NULL) {
-        cReader->close();
-        delete cReader;
-    } else {
-        delete cReaderIdx;
-    }
     if (resultBcReaderIdx == NULL) {
         resultBcReader->close();
         delete resultBcReader;
     } else {
         delete resultBcReaderIdx;
+    }
+    if (cReaderIdx == NULL) {
+        cReader->close();
+        delete cReader;
+    } else {
+        delete cReaderIdx;
     }
     resultAbReader->close();
     delete resultAbReader;

@@ -43,14 +43,17 @@ int result2msa(int argc, const char **argv, const Command &command) {
         return EXIT_FAILURE;
     }
     uint16_t extended = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db3.c_str()));
+    const bool needSrc = (extended & Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC) != 0;
     bool touch = (par.preloadMode != Parameters::PRELOAD_MODE_MMAP);
     tDbrIdx = new IndexReader(par.db2, par.threads,
-                              extended & Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC ? IndexReader::SRC_SEQUENCES : IndexReader::SEQUENCES,
+                              needSrc ? IndexReader::SRC_SEQUENCES : IndexReader::SEQUENCES,
                               (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
     tDbr = tDbrIdx->sequenceReader;
     targetHeaderReaderIdx = new IndexReader(par.db2, par.threads,
-                                            extended & Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC ? IndexReader::SRC_HEADERS : IndexReader::HEADERS,
-                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
+                                            needSrc ? IndexReader::SRC_HEADERS : IndexReader::HEADERS,
+                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                            DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA, "",
+                                            tDbrIdx->index);
     targetHeaderReader = targetHeaderReaderIdx->sequenceReader;
 
     DBReader<DBKeyType> *qDbr = NULL;
@@ -577,8 +580,8 @@ int result2msa(int argc, const char **argv, const Command &command) {
             delete targetHeaderReader;
         }
     } else {
-        delete tDbrIdx;
         delete targetHeaderReaderIdx;
+        delete tDbrIdx;
     }
 
     if (refReader != NULL) {
