@@ -275,7 +275,9 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                 numBatchesInCachedDB = dbBatches.size();
                 charsOfBatches = numSubjectBytes;
                 subjectsOfBatches = numSubjects;
-                d_cacheddb = std::make_shared<GpuDatabaseAllocation>(numSubjectBytes, numSubjects);
+                // one spare offset per batch: batches uploaded on the first scan must not share their
+                // boundary offset entry (see assignBatchesToGpuMem)
+                d_cacheddb = std::make_shared<GpuDatabaseAllocation>(numSubjectBytes, numSubjects, numBatchesInCachedDB);
 
                 for(int i = 0; i < numCopyBuffers; i++){
                     if(needsPinnedStagingBuffers){
@@ -335,7 +337,7 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                 //std::cout << "numBatchesInCachedDB " << numBatchesInCachedDB << ", charsOfBatches " << charsOfBatches << ", subjectsOfBatches " << subjectsOfBatches << "\n";
 
                 assert(usedGpuMem + totalRequiredMemForBatches <= gpumemlimit);
-                d_cacheddb = std::make_shared<GpuDatabaseAllocation>(charsOfBatches, subjectsOfBatches);
+                d_cacheddb = std::make_shared<GpuDatabaseAllocation>(charsOfBatches, subjectsOfBatches, numBatchesInCachedDB);
             }
         }
 
@@ -1967,12 +1969,18 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
                 dstInfo.lengthsPtr = ws.d_cacheddb->getLengthData();
                 dstInfo.offsetsPtr = ws.d_cacheddb->getOffsetData();
 
+                // Each batch writes usedSeq+1 offsets (rebased to its own first character). Batches
+                // are uploaded on the first scan on alternating copy streams, so sharing the boundary
+                // entry (batch i's end, batch i+1's start) races: if batch i's copy lands last, batch
+                // i+1's first subject points usedBytes(i) past its characters. Give every batch its own
+                // usedSeq+1 entries; after that scan fullscan_processCacheableBatches_notYetCached
+                // writes the merged layout and points the batches into it again.
                 for(size_t i = 0; i < ws.getNumBatchesInCachedDB(); i++){
                     batchPlansDstInfoVec[gpu].push_back(dstInfo);
                     const auto& plan = batchPlans[gpu][i];
                     dstInfo.charsPtr += plan.usedBytes;
                     dstInfo.lengthsPtr += plan.usedSeq;
-                    dstInfo.offsetsPtr += plan.usedSeq;
+                    dstInfo.offsetsPtr += plan.usedSeq + 1;
                 }
 
                 for(size_t i = ws.getNumBatchesInCachedDB(), buf = 0; i < batchPlans[gpu].size(); i++, buf = (buf+1)%ws.numCopyBuffers){
@@ -1989,8 +1997,14 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         auto& ws = *workingSets[gpu];
         if(ws.getNumBatchesInCachedDB() > 0){
             batchPlansDstInfoVec_cachedDB[gpu][0].isUploaded = true;
+            // From now on the cached DB holds the merged layout (numSubjects+1 offsets), so a cached
+            // batch's offsets start at its first subject, without the spare entries the first scan
+            // gives each batch (assignBatchesToGpuMem).
+            size_t batchSeq = 0;
             for(size_t i = 0; i < ws.getNumBatchesInCachedDB(); i++){
                 batchPlansDstInfoVec[gpu][i].isUploaded = true;
+                batchPlansDstInfoVec[gpu][i].offsetsPtr = ws.d_cacheddb->getOffsetData() + batchSeq;
+                batchSeq += batchPlans[gpu][i].usedSeq;
             }
         }
         allCacheableBatchesAreUploaded[gpu] = true;
