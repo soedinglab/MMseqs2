@@ -176,6 +176,16 @@ public:
         return (!str.compare(str.length() - suffix.length(), suffix.length(), suffix));
     }
 
+    static std::string dbPathWithoutIndex(const std::string &dbname) {
+        if (endsWith(".idx", dbname)) {
+            return dbname.substr(0, dbname.size() - 4);
+        }
+        if (endsWith(".linidx", dbname)) {
+            return dbname.substr(0, dbname.size() - 7);
+        }
+        return dbname;
+    }
+
     static std::vector<std::string> split(const std::string &str, const std::string &sep);
 
     static std::string& implode(const std::vector<std::string> &splits, char sep, std::string& str) {

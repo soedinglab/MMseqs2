@@ -7,6 +7,7 @@ set(TESTS
         TestAlignmentTraceback.cpp
         TestAlp.cpp
         TestBacktraceTranslator.cpp
+        TestClusterDelta.cpp
         TestCompositionBias.cpp
         TestCounting.cpp
         TestDBReader.cpp

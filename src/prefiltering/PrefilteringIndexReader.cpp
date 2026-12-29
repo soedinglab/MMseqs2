@@ -1,4 +1,5 @@
 #include "PrefilteringIndexReader.h"
+#include "ClusterDelta.h"
 #include "DBWriter.h"
 #include "Prefiltering.h"
 #include "ExtendedSubstitutionMatrix.h"
@@ -32,6 +33,10 @@ unsigned int PrefilteringIndexReader::GENERATOR = 22;
 unsigned int PrefilteringIndexReader::SPACEDPATTERN = 23;
 unsigned int PrefilteringIndexReader::ALNINDEX = 24;
 unsigned int PrefilteringIndexReader::ALNDATA = 25;
+unsigned int PrefilteringIndexReader::DELTAMETA = 26;
+unsigned int PrefilteringIndexReader::DELTAFRAMEINDEX = 27;
+unsigned int PrefilteringIndexReader::DELTACLUSTERINDEX = 28;
+unsigned int PrefilteringIndexReader::DELTAALNDATA = 29;
 
 extern const char* version;
 
@@ -57,9 +62,11 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
                                               bool hasSpacedKmer, const std::string &spacedKmerPattern,
                                               bool compBiasCorrection, int alphabetSize, int kmerSize, int maskMode,
                                               int maskLowerCase, float maskProb, int maskNrepeats, int kmerThr, int targetSearchMode, int splits,
-                                              int indexSubset) {
+                                              int indexSubset,
+                                              const std::string &inMappingPath, const std::string &outMappingPath) {
     const bool needKmerIndex = (indexSubset & Parameters::INDEX_SUBSET_NO_PREFILTER) == 0;
     const bool needSequenceLookup = (indexSubset & Parameters::INDEX_SUBSET_NO_SEQUENCE_LOOKUP) == 0;
+    const bool useClusterDelta = ((indexSubset & Parameters::INDEX_SUBSET_CLUSTER_DELTA) != 0) && (dbr2 != NULL) && (alndbr != NULL);
     if (needKmerIndex == false) {
         splits = 1;
     }
@@ -129,7 +136,10 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
     writer.alignToPageSize(SPLIT_SEQS);
     free(data);
 
-    if (dbr2 == NULL) {
+    if (useClusterDelta) {
+        ClusterDelta::build(dbr1, dbr2, hdbr2, alndbr, subMat, writer, SPLIT_SEQS, 6,
+                            inMappingPath, outMappingPath);
+    } else if (dbr2 == NULL) {
         writer.writeIndexEntry(DBR2INDEX, offsetIndex, DBReader<DBKeyType>::indexMemorySize(*dbr1)+1, SPLIT_SEQS);
         writer.writeIndexEntry(DBR2DATA,  offsetData,  dbr1->getTotalDataSize()+1, SPLIT_SEQS);
     } else {
@@ -163,12 +173,12 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
         writer.writeEnd(HDR1DATA, SPLIT_SEQS);
         writer.alignToPageSize(SPLIT_SEQS);
         free(data);
-        if (hdbr2 == NULL) {
+        if (hdbr2 == NULL && !useClusterDelta) {
             writer.writeIndexEntry(HDR2INDEX, offsetIndex, DBReader<DBKeyType>::indexMemorySize(*hdbr1)+1, SPLIT_SEQS);
             writer.writeIndexEntry(HDR2DATA,  offsetData, hdbr1->getTotalDataSize()+1, SPLIT_SEQS);
         }
     }
-    if (hdbr2 != NULL) {
+    if (hdbr2 != NULL && !useClusterDelta) {
         Debug(Debug::INFO) << "Write HDR2INDEX (" << HDR2INDEX << ")\n";
         data = DBReader<DBKeyType>::serialize(*hdbr2);
         writer.writeData(data, DBReader<DBKeyType>::indexMemorySize(*hdbr2), HDR2INDEX, SPLIT_SEQS);
@@ -182,7 +192,7 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
         writer.alignToPageSize(SPLIT_SEQS);
         free(data);
     }
-    if (alndbr != NULL) {
+    if (alndbr != NULL && !useClusterDelta) {
         Debug(Debug::INFO) << "Write ALNINDEX (" << ALNINDEX << ")\n";
         data = DBReader<DBKeyType>::serialize(*alndbr);
         writer.writeData(data, DBReader<DBKeyType>::indexMemorySize(*alndbr), ALNINDEX, SPLIT_SEQS);
@@ -305,7 +315,7 @@ void PrefilteringIndexReader::createIndexFile(const std::string &outDB,
         }
     }
 
-    if (Parameters::isEqualDbtype(seqType, Parameters::DBTYPE_HMM_PROFILE) == false && indexSubset != Parameters::INDEX_SUBSET_NO_PREFILTER) {
+    if (Parameters::isEqualDbtype(seqType, Parameters::DBTYPE_HMM_PROFILE) == false && needKmerIndex == true) {
         ExtendedSubstitutionMatrix::freeScoreMatrix(s3);
         ExtendedSubstitutionMatrix::freeScoreMatrix(s2);
     }

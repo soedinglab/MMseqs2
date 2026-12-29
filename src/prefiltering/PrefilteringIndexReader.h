@@ -50,6 +50,10 @@ public:
     static unsigned int SPACEDPATTERN;
     static unsigned int ALNINDEX;
     static unsigned int ALNDATA;
+    static unsigned int DELTAMETA;
+    static unsigned int DELTAFRAMEINDEX;
+    static unsigned int DELTACLUSTERINDEX;
+    static unsigned int DELTAALNDATA;
 
     static bool checkIfIndexFile(DBReader<DBKeyType> *reader);
     static std::string indexName(const std::string &outDB);
@@ -60,7 +64,8 @@ public:
                                 DBReader<DBKeyType> *alndbr,
                                 BaseMatrix *seedSubMat, int maxSeqLen, bool spacedKmer, const std::string &spacedKmerPattern,
                                 bool compBiasCorrection, int alphabetSize, int kmerSize, int maskMode,
-                                int maskLowerCase, float maskProb, int maskNrepeats, int kmerThr, int targetSearchMode, int splits, int indexSubset = 0);
+                                int maskLowerCase, float maskProb, int maskNrepeats, int kmerThr, int targetSearchMode, int splits, int indexSubset = 0,
+                                const std::string &inMappingPath = "", const std::string &outMappingPath = "");
 
     static DBReader<DBKeyType> *openNewHeaderReader(DBReader<DBKeyType>*dbr, unsigned int dataIdx, unsigned int indexIdx, int threads, bool touchIndex, bool touchData);
 

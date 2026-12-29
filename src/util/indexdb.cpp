@@ -1,4 +1,5 @@
 #include "DBReader.h"
+#include "ClusterDelta.h"
 #include "Util.h"
 #include "FileUtil.h"
 #include "PrefilteringIndexReader.h"
@@ -14,7 +15,7 @@ void setIndexDbDefaults(Parameters *p) {
     p->sensitivity = 5.7;
 }
 
-std::string findIncompatibleParameter(DBReader<DBKeyType>& index, const Parameters& par, int kmerScore, const int dbtype) {
+std::string findIncompatibleParameter(DBReader<DBKeyType>& index, const Parameters& par, int kmerScore, const int dbtype, bool useClusterDelta) {
     PrefilteringIndexData meta = PrefilteringIndexReader::getMetadata(&index);
     if (meta.compBiasCorr != par.compBiasCorrection)
         return "compBiasCorrection";
@@ -37,6 +38,8 @@ std::string findIncompatibleParameter(DBReader<DBKeyType>& index, const Paramete
         return "seedScoringMatrixFile";
     if (par.spacedKmerPattern != PrefilteringIndexReader::getSpacedPattern(&index))
         return "spacedKmerPattern";
+    if (ClusterDelta::Reader::hasClusterDelta(&index) != useClusterDelta)
+        return "indexSubset";
     return "";
 }
 
@@ -138,6 +141,10 @@ int indexdb(int argc, const char **argv, const Command &command) {
     const std::string& baseDB = ppDB ? par.db1 + par.indexDbsuffix : par.db2;
     std::string indexDB = PrefilteringIndexReader::indexName(baseDB);
 
+    const bool noHeaders = (par.indexSubset & Parameters::INDEX_SUBSET_NO_HEADERS) != 0;
+    const bool noAlignment = (par.indexSubset & Parameters::INDEX_SUBSET_NO_ALIGNMENT) != 0;
+    const bool useClusterDelta = ppDB && !noAlignment && ((par.indexSubset & Parameters::INDEX_SUBSET_CLUSTER_DELTA) != 0);
+
     int status = EXIT_SUCCESS;
     bool recreate = true;
     std::string indexDbType = indexDB + ".dbtype";
@@ -151,7 +158,7 @@ int indexdb(int argc, const char **argv, const Command &command) {
         }
 
         std::string check;
-        const bool compatible = PrefilteringIndexReader::checkIfIndexFile(&index) && (check = findIncompatibleParameter(index, par, kmerScore, dbr.getDbtype())) == "";
+        const bool compatible = PrefilteringIndexReader::checkIfIndexFile(&index) && (check = findIncompatibleParameter(index, par, kmerScore, dbr.getDbtype(), useClusterDelta)) == "";
         index.close();
         if (compatible) {
             Debug(Debug::INFO) << "Index is up to date and compatible. Force recreation with --check-compatibility 0 parameter.\n";
@@ -168,33 +175,34 @@ int indexdb(int argc, const char **argv, const Command &command) {
         }
     }
 
-    const bool noHeaders = (par.indexSubset & Parameters::INDEX_SUBSET_NO_HEADERS) != 0;
     if (recreate) {
-        DBReader<DBKeyType> *hdbr1 = NULL;
-        if (noHeaders == false) {
-            hdbr1 = new DBReader<DBKeyType>(hdr1.c_str(), hdr1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-            hdbr1->open(DBReader<DBKeyType>::NOSORT);
-        }
-
-        DBReader<DBKeyType> *hdbr2 = NULL;
-        if (sameDB == false && ppDB == false && noHeaders == false) {
-            hdbr2 = new DBReader<DBKeyType>(par.hdr2.c_str(), par.hdr2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-            hdbr2->open(DBReader<DBKeyType>::NOSORT);
-        }
+        auto openHdr = [&](const std::string &h, const std::string &hIdx) -> DBReader<DBKeyType> * {
+            if (useClusterDelta && !FileUtil::fileExists((h + ".dbtype").c_str())) {
+                return NULL;
+            }
+            DBReader<DBKeyType> *r = new DBReader<DBKeyType>(h.c_str(), hIdx.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+            r->open(DBReader<DBKeyType>::NOSORT);
+            return r;
+        };
+        DBReader<DBKeyType> *hdbr1 = noHeaders ? NULL : openHdr(useClusterDelta ? par.hdr1 : hdr1, useClusterDelta ? par.hdr1Index : hdr1Index);
+        DBReader<DBKeyType> *hdbr2 = (!noHeaders && (useClusterDelta || (!sameDB && !ppDB)))
+            ? openHdr(useClusterDelta ? hdr1 : par.hdr2, useClusterDelta ? hdr1Index : par.hdr2Index) : NULL;
 
         DBReader<DBKeyType> *alndbr = NULL;
-        const bool noAlignment = (par.indexSubset & Parameters::INDEX_SUBSET_NO_ALIGNMENT) != 0;
         if (ppDB == true && noAlignment == false) {
             alndbr = new DBReader<DBKeyType>(alnFile.c_str(), alnIndexFile.c_str(),
                                                 par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
             alndbr->open(DBReader<DBKeyType>::NOSORT);
         }
 
+        std::string inMappingPath = useClusterDelta ? (par.db1 + "_mapping") : "";
+        std::string outMappingPath = useClusterDelta ? (indexDB + "_mapping") : "";
         DBReader<DBKeyType>::removeDb(indexDB);
         PrefilteringIndexReader::createIndexFile(indexDB, &dbr, dbr2, hdbr1, hdbr2, alndbr, seedSubMat, par.maxSeqLen,
                                                  par.spacedKmer, par.spacedKmerPattern, par.compBiasCorrection,
                                                  seedSubMat->alphabetSize, par.kmerSize, par.maskMode, par.maskLowerCaseMode,
-                                                 par.maskProb, par.maskNrepeats,kmerScore, par.targetSearchMode, par.split, par.indexSubset);
+                                                 par.maskProb, par.maskNrepeats,kmerScore, par.targetSearchMode, par.split, par.indexSubset,
+                                                 inMappingPath, outMappingPath);
 
         if (alndbr != NULL) {
             alndbr->close();

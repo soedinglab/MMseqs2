@@ -8,16 +8,35 @@
 
 class MappingReader {
 public:
+    struct __attribute__((__packed__)) Pair{
+        DBKeyType dbkey;
+        TaxID taxon;
+    };
+    //                    T  A   X   M  Version
+    static const char *magicBytes() {
+        static const char m[5] = {19, 0, 23, 12, sizeof(DBKeyType) == sizeof(uint64_t) ? 2 : 0};
+        return m;
+    }
+    static const size_t MAGIC_LEN = 5;
+
     static std::pair<char *, size_t> serialize(const MappingReader &reader) {
-        size_t serialized_size = reader.magicLen + reader.count * sizeof(Pair);
+        size_t serialized_size = MAGIC_LEN + reader.count * sizeof(Pair);
         char* data = (char*)malloc(serialized_size);
-        memcpy(data, reader.magic, reader.magicLen);
-        memcpy(data + reader.magicLen, reader.entries, reader.count * sizeof(Pair));
+        memcpy(data, magicBytes(), MAGIC_LEN);
+        memcpy(data + MAGIC_LEN, reader.entries, reader.count * sizeof(Pair));
         return std::make_pair(data, serialized_size);
     }
 
     MappingReader(const std::string &db, const bool dbInput = true) {
         std::string input = dbInput ? db + "_mapping" : db;
+        if (dbInput && !FileUtil::fileExists(input.c_str())) {
+            std::string baseDb = Util::dbPathWithoutIndex(db);
+            if (baseDb != db && FileUtil::fileExists((baseDb + "_mapping").c_str())) {
+                input = baseDb + "_mapping";
+            } else if (FileUtil::fileExists((db + ".idx_mapping").c_str())) {
+                input = db + ".idx_mapping";
+            }
+        }
         file = new MemoryMapped(input, MemoryMapped::WholeFile, MemoryMapped::SequentialScan);
         if (!file->isValid()) {
             delete file;
@@ -27,9 +46,9 @@ public:
         }
         char *data = (char *) file->getData();
         size_t dataSize = file->size();
-        if (file->size() > magicLen && memcmp(data, magic, magicLen) == 0) {
-            entries = reinterpret_cast<Pair*>(data + magicLen);
-            count = (dataSize - magicLen) / sizeof(Pair);
+        if (file->size() > MAGIC_LEN && memcmp(data, magicBytes(), MAGIC_LEN) == 0) {
+            entries = reinterpret_cast<Pair*>(data + MAGIC_LEN);
+            count = (dataSize - MAGIC_LEN) / sizeof(Pair);
             return;
         }
         std::vector<std::pair<DBKeyType, TaxID>> mapping;
@@ -92,15 +111,8 @@ public:
 
 private:
     MemoryMapped* file;
-    struct __attribute__((__packed__)) Pair{
-        DBKeyType dbkey;
-        TaxID taxon;
-    };
     Pair* entries;
     size_t count;
-    //                    T  A   X   M  Version
-    const char magic[5] = {19, 0, 23, 12, sizeof(DBKeyType) == sizeof(uint64_t) ? 2 : 0};
-    const size_t magicLen = 5;
     static bool compareTaxa(const Pair &lhs, const Pair &rhs) {
         return (lhs.dbkey <= rhs.dbkey);
     }

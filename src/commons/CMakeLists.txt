@@ -5,6 +5,7 @@ set(commons_header_files
         commons/ByteParser.h
         commons/CSProfile.h
         commons/CSProfile.cpp
+        commons/ClusterDelta.h
         commons/Command.h
         commons/CommandCaller.h
         commons/Concat.h
@@ -53,6 +54,7 @@ set(commons_source_files
         commons/A3MReader.cpp
         commons/Application.cpp
         commons/BaseMatrix.cpp
+        commons/ClusterDelta.cpp
         commons/Command.cpp
         commons/CommandCaller.cpp
         commons/DBConcat.cpp
