@@ -69,6 +69,7 @@ struct ScoreEndposSearch{
     int gex = 0;
     int kernelOutputArraySize = 1000000;
     int topNSize = 10000;
+    int maxTopNSize = 10000;
     int maxNumQueries = 1;
     std::vector<int> deviceIds;
     cuda::std::span<MultiConfigScoreWithEndPosAlignerInterface*> standardAlignerPerGpu;
@@ -108,6 +109,8 @@ struct ScoreEndposSearch{
     void destroyWorkingSets();
 
     void destroyPssms();
+    void releaseQueryResources();
+    size_t workspaceBytes() const;
 
     /*
         Search in complete database

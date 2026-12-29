@@ -18,6 +18,19 @@ inline Marv::Stats marvSearch(Marv& marv, bool gapped, const char* query, int qu
     return marv.search_scoreOnly(results, query, queryLength, profile, topN, Marv::GAPLESS, 0, 0, true, true);
 }
 
+inline std::vector<Marv::Stats> marvSearchBatch(Marv& marv, bool gapped,
+                                                const std::vector<const char*>& queries,
+                                                const std::vector<int>& queryLengths,
+                                                const std::vector<int8_t*>& profiles,
+                                                int topN, Marv::Result* results) {
+    if (gapped) {
+        return marv.search_scoreOnly_then_scoreEndpos_for_tops(results, queries, queryLengths, profiles, topN, -11, -1,
+                                                               Marv::GAPLESS, true, true,
+                                                               Marv::SMITH_WATERMAN_ENDPOS, true, true);
+    }
+    return marv.search_scoreOnly(results, queries, queryLengths, profiles, topN, Marv::GAPLESS, 0, 0, true, true);
+}
+
 struct GPUSharedMemory {
     enum State {
         IDLE,
