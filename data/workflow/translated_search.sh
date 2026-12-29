@@ -65,6 +65,8 @@ if [ -n "$NO_TARGET_INDEX" ]; then
                 || fail "makepaddedseqdb target ORFs died"
         fi
         TARGET="${TMP_PATH}/t_orfs_aa_pad"
+        # makepaddedseqdb assigns new keys, offsetalignment has to look up the ORF headers by these
+        TARGET_ORF="${TMP_PATH}/t_orfs_aa_pad"
     fi
 fi
 fi
