@@ -176,6 +176,15 @@ public:
           signedSegLen(0),
           profileSigned(NULL),
           hSigned(NULL) {
+        allocBuffers();
+    }
+
+    ~Impl() {
+        freeBuffers();
+    }
+
+    void allocBuffers() {
+        maxSegLen = static_cast<int32_t>((maxSequenceLength + (VECSIZE_INT * 4) - 1) / (VECSIZE_INT * 4));
         const size_t profileByteSize = static_cast<size_t>(this->aaSize) * maxSegLen * (VECSIZE_INT * 4);
         const size_t stateSize = static_cast<size_t>(maxSegLen) * sizeof(simd_int);
         profileByte = static_cast<int8_t*>(mem_align(ALIGN_INT, profileByteSize));
@@ -195,7 +204,7 @@ public:
         memset(compositionBias, 0, this->maxSequenceLength * sizeof(int8_t));
     }
 
-    ~Impl() {
+    void freeBuffers() {
         free(profileByte);
         free(vHStore);
         free(vHLoad);
@@ -207,7 +216,17 @@ public:
         delete[] queryMat;
     }
 
+    void ensureCapacity(size_t queryLen) {
+        if (queryLen + 1 <= maxSequenceLength) {
+            return;
+        }
+        freeBuffers();
+        maxSequenceLength = std::max(queryLen + 1, maxSequenceLength * 2);
+        allocBuffers();
+    }
+
     void initQuery(const Sequence *q, const int8_t *mat, const BaseMatrix *m) {
+        ensureCapacity(static_cast<size_t>(q->L));
         isProfile = Parameters::isEqualDbtype(q->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE);
         queryLength = q->L;
         alphabetSize = m->alphabetSize;

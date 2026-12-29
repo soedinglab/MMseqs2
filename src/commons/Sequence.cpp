@@ -119,28 +119,49 @@ Sequence::Sequence(size_t maxLen, int seqType, const BaseMatrix *subMat, const u
         // setup memory for profiles
         profile_row_size = (size_t) PROFILE_AA_SIZE / (VECSIZE_INT*4); //
         profile_row_size = (profile_row_size+1) * (VECSIZE_INT*4); // for SIMD memory alignment
-        this->pNullBuffer           = new float[maxLen + 1];
-        this->neffM                 = new float[maxLen + 1];
-#ifdef GAP_POS_SCORING
-        this->gDel                  = new uint8_t[maxLen + 1];
-        this->gIns                  = new uint8_t[maxLen + 1];
-#endif
-        this->profile_for_alignment = (int8_t *)       mem_align(ALIGN_INT, (maxLen + 1) * subMat->alphabetSize * sizeof(int8_t));
-        memset(this->profile_for_alignment, 0, (maxLen + 1) * subMat->alphabetSize * sizeof(int8_t));
         if (kmerSize > 0) {
             profile_matrix = new ScoreMatrix*[PROFILE_AA_SIZE]; // init 20 matrix pointer (its more than enough for all kmer parameter)
             for (size_t i = 0; i < kmerSize; i++) {
                 profile_matrix[i] = new ScoreMatrix(NULL, NULL, PROFILE_AA_SIZE, profile_row_size);
             }
-            this->profile_score         = (short *)        mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(short));
-            this->profile_index         = (unsigned int *) mem_align(ALIGN_INT, (maxLen + 1) * profile_row_size * sizeof(int));
-            for (size_t i = 0; i < (maxLen + 1) * profile_row_size; ++i){
-                profile_score[i] = -SHRT_MAX;
-                profile_index[i] = UINT_MAX;
-            }
         }
+        allocProfileBuffers(maxLen);
     }
     currItPos = -1;
+}
+
+void Sequence::allocProfileBuffers(size_t len) {
+    this->pNullBuffer           = new float[len + 1];
+    this->neffM                 = new float[len + 1];
+#ifdef GAP_POS_SCORING
+    this->gDel                  = new uint8_t[len + 1];
+    this->gIns                  = new uint8_t[len + 1];
+#endif
+    this->profile_for_alignment = (int8_t *) mem_align(ALIGN_INT, (len + 1) * subMat->alphabetSize * sizeof(int8_t));
+    memset(this->profile_for_alignment, 0, (len + 1) * subMat->alphabetSize * sizeof(int8_t));
+    if (kmerSize > 0) {
+        this->profile_score     = (short *)        mem_align(ALIGN_INT, (len + 1) * profile_row_size * sizeof(short));
+        this->profile_index     = (unsigned int *) mem_align(ALIGN_INT, (len + 1) * profile_row_size * sizeof(int));
+        for (size_t i = 0; i < (len + 1) * profile_row_size; ++i) {
+            profile_score[i] = -SHRT_MAX;
+            profile_index[i] = UINT_MAX;
+        }
+    }
+}
+
+void Sequence::freeProfileBuffers() {
+    delete[] neffM;
+#ifdef GAP_POS_SCORING
+    delete[] gDel;
+    delete[] gIns;
+#endif
+    delete[] pNullBuffer;
+    free(profile_score);
+    free(profile_index);
+    free(profile_for_alignment);
+    profile_score = NULL;
+    profile_index = NULL;
+    profile_for_alignment = NULL;
 }
 
 Sequence::~Sequence() {
@@ -161,15 +182,7 @@ Sequence::~Sequence() {
             delete profile_matrix[i];
         }
         delete[] profile_matrix;
-        delete[] neffM;
-#ifdef GAP_POS_SCORING
-        delete[] gDel;
-        delete[] gIns;
-#endif
-        delete[] pNullBuffer;
-        free(profile_score);
-        free(profile_index);
-        free(profile_for_alignment);
+        freeProfileBuffers();
     }
 }
 
@@ -319,12 +332,23 @@ void Sequence::mapSequence(size_t id, DBKeyType dbKey, std::pair<const unsigned 
 }
 
 void Sequence::mapProfile(const char * profileData, unsigned int seqLen){
+    if (seqLen > maxLen) {
+        size_t newMaxLen = std::max<size_t>(seqLen, maxLen * 2);
+        numSequence = static_cast<unsigned char *>(realloc(numSequence, newMaxLen + 1));
+        numConsensusSequence = static_cast<unsigned char *>(realloc(numConsensusSequence, newMaxLen + 1));
+        if (numSequenceAux != NULL) {
+            numSequenceAux = static_cast<unsigned char *>(realloc(numSequenceAux, newMaxLen + 1));
+        }
+        freeProfileBuffers();
+        maxLen = newMaxLen;
+        allocProfileBuffers(maxLen);
+    }
     char * data = (char *) profileData;
     size_t currPos = 0;
     // if no data exists
     {
         size_t l = 0;
-        while (l < maxLen  && l < seqLen){
+        while (l < seqLen){
             if (profile_score != NULL) {
                 for (size_t aa_idx = 0; aa_idx < PROFILE_AA_SIZE; aa_idx++) {
                     profile_score[l * profile_row_size + aa_idx] = static_cast<short>(data[currPos + aa_idx]);
@@ -345,9 +369,6 @@ void Sequence::mapProfile(const char * profileData, unsigned int seqLen){
             currPos += PROFILE_READIN_SIZE;
         }
         this->L = l;
-        if(l > maxLen){
-            Debug(Debug::INFO) << "Entry " << dbKey << " is longer than max seq. len " << maxLen << "\n";
-        }
     }
 
     // create alignment profile directly from raw profile data

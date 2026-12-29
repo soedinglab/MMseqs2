@@ -731,8 +731,10 @@ void SmithWaterman::resizeQuery(size_t queryLen) {
 	}
 	if (queryAllocated) {
 		freeQuery();
+		queryCapacity = std::max(queryLen + 1, queryCapacity * 2);
+	} else {
+		queryCapacity = std::max(queryCapacity, queryLen + 1);
 	}
-	queryCapacity = std::max(queryCapacity, queryLen + 1);
 	allocQuery();
 	queryAllocated = true;
 }

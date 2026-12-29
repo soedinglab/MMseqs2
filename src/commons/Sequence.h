@@ -563,6 +563,8 @@ public:
     unsigned char reducedPrimaryRemap[256];
 
 private:
+    void allocProfileBuffers(size_t len);
+    void freeProfileBuffers();
     void mapSequence(const char *seq, unsigned int dataLen);
     // read next kmer profile in profile_matrix
     void nextProfileKmer();

@@ -75,7 +75,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     QueryMatcherTaxonomyHook *taxonomyHook){
     Debug::Progress progress(qdbr->getSize());
     const int querySeqType = qdbr->getDbtype();
-    const size_t qMaxSeqLen = std::min<size_t>(par.maxSeqLen, qdbr->getMaxSeqLen());
+    const size_t qMaxSeqLen = qdbr->getMaxSeqLen();
     Sequence qSeq(qMaxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
 
 #ifdef HAVE_METAL
@@ -113,7 +113,7 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
     const size_t topN = haveAuxQuery ? std::min(tdbr->getSize(), (size_t) Sequence::AUX_RESCORE_TOP_N)
                                      : (packedTarget ? std::min(tdbr->getSize(), par.maxResListLen) : par.maxResListLen);
     Sequence *seqAux = (qAuxProfileDbr != NULL)
-        ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
+        ? new Sequence(qAuxProfileDbr->getMaxSeqLen(), Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
         : NULL;
     const unsigned char xPrimary = subMat->aa2num[static_cast<int>('X')];
     const int maskThreshold = par.maskNrepeats + 1;
@@ -310,6 +310,10 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
             batchStats[0] = marvSearch(*marv, gapped, reinterpret_cast<const char *>(qSeq.numSequence), qSeq.L, profile,
                                        par.maxResListLen, batchResults.data());
         } else {
+            if (static_cast<size_t>(qSeq.L) > layout->maxSeqLen) {
+                Debug(Debug::ERROR) << "Query sequence length (" << qSeq.L << ") exceeds GPU server --max-seq-len (" << layout->maxSeqLen << ")\n";
+                EXIT(EXIT_FAILURE);
+            }
             bool claimed = false;
             while (!claimed) {
                 if (layout->serverExit.load(std::memory_order_acquire) == true) {
@@ -535,20 +539,21 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
 #endif
         char buffer[1024+32768];
         std::vector<hit_t> threadShortResults;
-        Sequence qSeq(std::min<size_t>(par.maxSeqLen, qdbr->getMaxSeqLen()), querySeqType, subMat, 0, false, par.compBiasCorrection);
-        Sequence tSeq(std::min<size_t>(par.maxSeqLen, tdbr->getMaxSeqLen()), targetSeqType, subMat, 0, false, par.compBiasCorrection);
+        const size_t qMaxSeqLen = qdbr->getMaxSeqLen();
+        Sequence qSeq(qMaxSeqLen, querySeqType, subMat, 0, false, par.compBiasCorrection);
+        Sequence tSeq(tdbr->getMaxSeqLen(), targetSeqType, subMat, 0, false, par.compBiasCorrection);
         Sequence *seqAux = (qAuxProfileDbr != NULL)
-            ? new Sequence(par.maxSeqLen, Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
+            ? new Sequence(qAuxProfileDbr->getMaxSeqLen(), Parameters::DBTYPE_HMM_PROFILE, subMatAux, 0, false, false, false)
             : NULL;
         std::vector<int8_t> auxTable;
         bool haveAuxTable = false;
-        SmithWaterman aligner(par.maxSeqLen, subMat->alphabetSize,
+        SmithWaterman aligner(qMaxSeqLen, subMat->alphabetSize,
                               par.compBiasCorrection, par.compBiasCorrectionScale, NULL);
         // The gapless scan has its own runtime-dispatched implementation; the striped
         // Smith-Waterman aligner above is only needed for alignmentMode != 0.
         UngappedAligner *ungappedAligner = NULL;
         if (alignmentMode == 0) {
-            ungappedAligner = new UngappedAligner(par.maxSeqLen, subMat->alphabetSize,
+            ungappedAligner = new UngappedAligner(qMaxSeqLen, subMat->alphabetSize,
                                                   par.compBiasCorrection, par.compBiasCorrectionScale);
         }
 
