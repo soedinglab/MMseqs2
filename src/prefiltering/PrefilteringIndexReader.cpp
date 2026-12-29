@@ -388,6 +388,25 @@ DBReader<DBKeyType> *PrefilteringIndexReader::openNewReader(DBReader<DBKeyType>*
     return reader;
 }
 
+DBReader<DBKeyType> *PrefilteringIndexReader::openNewDeltaReader(DBReader<DBKeyType> *dbr, int deltaMode, int threads, bool touchData) {
+    if (!ClusterDelta::Reader::hasClusterDelta(dbr)) {
+        return NULL;
+    }
+    DBReader<DBKeyType> *bDbr = openNewReader(dbr, DBR1DATA, DBR1INDEX, true, threads, false, false);
+    if (bDbr == NULL) {
+        return NULL;
+    }
+    ClusterDelta::Reader *delta = new ClusterDelta::Reader(dbr, bDbr, threads, touchData);
+    if (deltaMode == DBReader<DBKeyType>::DELTA_HDR && !delta->hasHeaders()) {
+        delete delta;
+        bDbr->close();
+        delete bDbr;
+        Debug(Debug::ERROR) << "ClusterDelta index was built without headers\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return new DBReader<DBKeyType>(delta, deltaMode, bDbr, threads);
+}
+
 SequenceLookup *PrefilteringIndexReader::getSequenceLookup(unsigned int split, DBReader<DBKeyType> *dbr, int preloadMode) {
     PrefilteringIndexData data = getMetadata(dbr);
     if (split >= (unsigned int)data.splits) {

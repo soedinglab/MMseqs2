@@ -197,6 +197,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
 
         std::string result;
         result.reserve(300 * 1024);
+        std::string centerHeaderCopy;
         char buffer[1024 + 32768*4];
 
 #pragma omp for schedule(dynamic, 10)
@@ -225,6 +226,10 @@ int result2msa(int argc, const char **argv, const Command &command) {
 
             char *centerSequenceHeader = queryHeaderReader->getData(centerHeaderId, thread_idx);
             size_t centerHeaderLength = queryHeaderReader->getEntryLen(centerHeaderId) - 1;
+            if (sameDatabase) {
+                centerHeaderCopy.assign(centerSequenceHeader, centerHeaderLength);
+                centerSequenceHeader = &centerHeaderCopy[0];
+            }
 
             if (par.msaFormatMode == Parameters::FORMAT_MSA_STOCKHOLM_FLAT) {
                 accession = Util::parseFastaHeader(centerSequenceHeader);

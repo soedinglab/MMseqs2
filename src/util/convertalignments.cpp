@@ -173,8 +173,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     }
     MappingReader* mapping = NULL;
     if (needTaxonomy || needTaxonomyMapping) {
-        std::string db2NoIndexName = PrefilteringIndexReader::dbPathWithoutIndex(par.db2);
-        mapping = new MappingReader(db2NoIndexName);
+        mapping = new MappingReader(par.db2);
     }
 
     bool isTranslatedSearch = false;
@@ -345,6 +344,9 @@ int convertalignments(int argc, const char **argv, const Command &command) {
         std::string queryHeaderBuffer;
         queryHeaderBuffer.reserve(1024);
 
+        std::string querySeqBuffer;
+        querySeqBuffer.reserve(1024);
+
         std::string targetProfData;
         targetProfData.reserve(1024);
 
@@ -371,6 +373,9 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                 if (queryProfile) {
                     size_t queryEntryLen = qDbr.sequenceReader->getEntryLen(qId);
                     Sequence::extractProfileConsensus(querySeqData, queryEntryLen, *subMat, queryProfData);
+                } else if (sameDB) {
+                    querySeqBuffer.assign(querySeqData, querySeqLen);
+                    querySeqData = &querySeqBuffer[0];
                 }
             }
 

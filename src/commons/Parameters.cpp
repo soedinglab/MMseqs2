@@ -211,7 +211,7 @@ Parameters::Parameters():
         // indexdb
         PARAM_CHECK_COMPATIBLE(PARAM_CHECK_COMPATIBLE_ID, "--check-compatible", "Check compatible", "0: Always recreate index, 1: Check if recreating index is needed, 2: Fail if index is incompatible", typeid(int), (void *) &checkCompatible, "^[0-2]{1}$", MMseqsParameter::COMMAND_MISC),
         PARAM_SEARCH_TYPE(PARAM_SEARCH_TYPE_ID, "--search-type", "Search type", "Search type 0: auto 1: amino acid, 2: translated, 3: nucleotide, 4: translated nucleotide alignment", typeid(int), (void *) &searchType, "^[0-4]{1}"),
-        PARAM_INDEX_SUBSET(PARAM_INDEX_SUBSET_ID, "--index-subset", "Index subset", "Create specialized index with subset of entries\n0: normal index\n1: index without headers\n2: index without prefiltering data\n4: index without aln (for cluster db)\n8: no sequence lookup (good for GPU only searches)\n16: store cluster members as delta-compressed ClusterDelta instead of _seq/_seq_h/_aln\nFlags can be combined bit wise", typeid(int), (void *) &indexSubset, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_INDEX_SUBSET(PARAM_INDEX_SUBSET_ID, "--index-subset", "Index subset", "Create specialized index with subset of entries\n0: normal index\n1: index without headers\n2: index without prefiltering data\n4: index without aln (for cluster db)\n8: no sequence lookup (good for GPU only searches)\n16: delta-compressed cluster members (for cluster db)\nFlags can be combined bit wise", typeid(int), (void *) &indexSubset, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_INDEX_DBSUFFIX(PARAM_INDEX_DBSUFFIX_ID, "--index-dbsuffix", "Index dbsuffix", "A suffix of the db (used for cluster dbs)", typeid(std::string), (void *) &indexDbsuffix, "", MMseqsParameter::COMMAND_HIDDEN),
         // createdb
         PARAM_USE_HEADER(PARAM_USE_HEADER_ID, "--use-fasta-header", "Use fasta header", "Use the id parsed from the fasta header as the index key instead of using incrementing numeric identifiers", typeid(bool), (void *) &useHeader, ""),
@@ -2293,15 +2293,22 @@ void Parameters::parseParameters(int argc, const char *pargv[], const Command &c
 }
 
 std::vector<std::string> Parameters::findMissingTaxDbFiles(const std::string &filename) {
+    std::string baseDb = Util::dbPathWithoutIndex(filename);
     std::vector<std::string> missingFiles;
-    if (FileUtil::fileExists((filename + "_mapping").c_str()) == false) {
+    const bool hasMapping = FileUtil::fileExists((filename + "_mapping").c_str()) ||
+                            (baseDb != filename && FileUtil::fileExists((baseDb + "_mapping").c_str())) ||
+                            FileUtil::fileExists((filename + ".idx_mapping").c_str());
+    const bool hasTaxonomy = FileUtil::fileExists((filename + "_taxonomy").c_str()) ||
+                             (baseDb != filename && FileUtil::fileExists((baseDb + "_taxonomy").c_str()));
+    if (!hasMapping) {
         missingFiles.emplace_back(filename + "_mapping");
-    } else if (FileUtil::fileExists((filename + "_taxonomy").c_str()) == true) {
+    } else if (hasTaxonomy) {
         return missingFiles;
     }
     const std::vector<std::string> suffices = {"_nodes.dmp",  "_names.dmp", "_merged.dmp"};
     for (size_t i = 0; i < suffices.size(); ++i) {
-        if (FileUtil::fileExists((filename + suffices[i]).c_str()) == false) {
+        if (FileUtil::fileExists((filename + suffices[i]).c_str()) == false &&
+            (baseDb == filename || FileUtil::fileExists((baseDb + suffices[i]).c_str()) == false)) {
             missingFiles.emplace_back(filename + suffices[i]);
         }
     }

@@ -528,7 +528,11 @@ std::unordered_map<TaxID, TaxonCounts> NcbiTaxonomy::getCladeCounts(const std::u
 }
 
 NcbiTaxonomy * NcbiTaxonomy::openTaxonomy(const std::string &database){
+    std::string baseDb = Util::dbPathWithoutIndex(database);
     std::string binFile = database + "_taxonomy";
+    if (!FileUtil::fileExists(binFile.c_str()) && baseDb != database) {
+        binFile = baseDb + "_taxonomy";
+    }
     if (FileUtil::fileExists(binFile.c_str())) {
         FILE* handle = fopen(binFile.c_str(), "r");
         struct stat sb;
@@ -552,9 +556,9 @@ NcbiTaxonomy * NcbiTaxonomy::openTaxonomy(const std::string &database){
         }
     }
     Debug(Debug::INFO) << "Loading NCBI taxonomy\n";
-    std::string nodesFile = database + "_nodes.dmp";
-    std::string namesFile = database + "_names.dmp";
-    std::string mergedFile = database + "_merged.dmp";
+    std::string nodesFile = baseDb + "_nodes.dmp";
+    std::string namesFile = baseDb + "_names.dmp";
+    std::string mergedFile = baseDb + "_merged.dmp";
     if (FileUtil::fileExists(nodesFile.c_str())
         && FileUtil::fileExists(namesFile.c_str())
         && FileUtil::fileExists(mergedFile.c_str())) {

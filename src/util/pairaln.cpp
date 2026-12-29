@@ -219,8 +219,7 @@ int pairaln(int argc, const char **argv, const Command& command) {
                                                 (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0);
     }
 
-    std::string db2NoIndexName = PrefilteringIndexReader::dbPathWithoutIndex(par.db2);
-    MappingReader* mapping = new MappingReader(db2NoIndexName);
+    MappingReader* mapping = new MappingReader(par.db2);
 
     DBReader<DBKeyType> alnDbr(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
     alnDbr.open(DBReader<DBKeyType>::NOSORT);

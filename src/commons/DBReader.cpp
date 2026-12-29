@@ -1,4 +1,5 @@
 #include "DBReader.h"
+#include "ClusterDelta.h"
 #include "FastSort.h"
 #include <algorithm>
 #include <climits>
@@ -27,7 +28,8 @@ threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
         indexFileName(strdup(indexFileName_)), size(0), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0),
         totalDataSize(0), dataSize(0), lastKey(T()), closed(1), dbtype(Parameters::DBTYPE_GENERIC_DB),
         compressedBuffers(NULL), compressedBufferSizes(NULL), dstream(NULL), index(NULL), id2local(NULL), local2id(NULL),
-        dataMapped(false), accessType(0), externalData(false), didMlock(false)
+        dataMapped(false), accessType(0), externalData(false), didMlock(false),
+        deltaReader(NULL), deltaBDbr(NULL), deltaMode(DELTA_NONE)
 {}
 
 template <typename T>
@@ -36,8 +38,41 @@ DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T
         threads(threads), dataMode(USE_INDEX), dataFileName(NULL), indexFileName(NULL),
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
         maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), dstream(NULL), index(index), sortedByOffset(true),
-        id2local(NULL), local2id(NULL), dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false)
+        id2local(NULL), local2id(NULL), dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false),
+        deltaReader(NULL), deltaBDbr(NULL), deltaMode(DELTA_NONE)
 {}
+
+static inline void setDeltaLastKey(DBKeyType &out, DBKeyType val) { out = val; }
+static inline void setDeltaLastKey(std::string &, DBKeyType) {}
+
+template <typename T>
+DBReader<T>::DBReader(ClusterDelta::Reader *delta, int deltaMode_, DBReader<DBKeyType> *bDbr, int threads) :
+        threads(threads), dataMode(USE_INDEX | USE_DATA), dataFileName(NULL), indexFileName(NULL),
+        size(0), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(0), lastKey(T()),
+        maxSeqLen(0), closed(0), dbtype(Parameters::DBTYPE_GENERIC_DB), compression(UNCOMPRESSED), padded(0), packedAlphabet(false),
+        compressedBuffers(NULL), compressedBufferSizes(NULL), dstream(NULL), index(NULL),
+        lookupSize(0), lookup(NULL), sourceSize(0), source(NULL), sortedByOffset(true),
+        id2local(NULL), local2id(NULL), dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false),
+        deltaReader(delta), deltaBDbr(bDbr), deltaMode(deltaMode_) {
+    const ClusterDelta::Meta &m = delta->getMeta();
+    if (deltaMode == DELTA_ALN) {
+        size = m.nClusters;
+        dbtype = Parameters::DBTYPE_ALIGNMENT_RES;
+        dataSize = m.totalEdges * 64;
+        maxSeqLen = m.maxMemberSeqLen;
+        if (deltaBDbr != NULL && deltaBDbr->getSize() > 0) {
+            setDeltaLastKey(lastKey, deltaBDbr->getLastKey());
+        }
+    } else {
+        size = static_cast<size_t>(m.totalMembers);
+        dbtype = (deltaMode == DELTA_SEQ) ? static_cast<int>(m.memberDbtype) : Parameters::DBTYPE_GENERIC_DB;
+        dataSize = (deltaMode == DELTA_SEQ) ? (static_cast<size_t>(m.totalAaCount) + 2 * size) : (size * 64);
+        maxSeqLen = (deltaMode == DELTA_SEQ) ? (m.maxMemberSeqLen + 2) : (m.maxHeaderLen + 1);
+        if (size > 0) {
+            setDeltaLastKey(lastKey, static_cast<DBKeyType>(size - 1));
+        }
+    }
+}
 
 template <typename T>
 void DBReader<T>::setDataFile(const char* dataFileName_)  {
@@ -81,6 +116,7 @@ void DBReader<T>::printMagicNumber(){
 }
 
 template <typename T> DBReader<T>::~DBReader(){
+    closeDelta();
     if(dataFileName != NULL) {
         free(dataFileName);
     }
@@ -99,6 +135,11 @@ template <typename T> DBReader<T>::~DBReader(){
 }
 
 template <typename T> bool DBReader<T>::open(int accessType){
+    if (deltaReader != NULL) {
+        this->accessType = accessType;
+        closed = 0;
+        return true;
+    }
     // count the number of entries
     this->accessType = accessType;
     if (dataFileName != NULL) {
@@ -314,6 +355,11 @@ template <typename T> void DBReader<T>::remapData(){
 }
 
 template <typename T> void DBReader<T>::close(){
+    if (deltaReader != NULL) {
+        closeDelta();
+        closed = 1;
+        return;
+    }
     if (dataMode & USE_LOOKUP || dataMode & USE_LOOKUP_REV) {
         delete[] lookup;
     }
@@ -439,6 +485,9 @@ template <typename T> size_t DBReader<T>::getAminoAcidDBSize() {
 }
 
 template <typename T> char* DBReader<T>::getData(size_t id, int thrIdx){
+    if (deltaReader != NULL) {
+        return getDeltaData(id, thrIdx);
+    }
     if(compression == COMPRESSED){
         return getDataCompressed(id, thrIdx);
     }else if (padded) {
@@ -449,6 +498,9 @@ template <typename T> char* DBReader<T>::getData(size_t id, int thrIdx){
 }
 
 template <typename T> char* DBReader<T>::getDataUncompressed(size_t id){
+    if (deltaReader != NULL) {
+        return getDeltaData(id);
+    }
     checkClosed();
     if(!(dataMode & USE_DATA)) {
         Debug(Debug::ERROR) << "DBReader is just open in INDEXONLY mode. Call of getData is not allowed" << "\n";
@@ -485,6 +537,9 @@ template <typename T> char* DBReader<T>::getDataByOffset(size_t offset) {
 
 template <typename T>
 void DBReader<T>::touchData(size_t id) {
+    if (deltaReader != NULL) {
+        return;
+    }
     if((dataMode & USE_DATA) && (dataMode & USE_FREAD) == 0) {
         char *data = getDataUncompressed(id);
         size_t currDataOffset = getOffset(id);
@@ -496,6 +551,9 @@ void DBReader<T>::touchData(size_t id) {
 
 template <typename T> char* DBReader<T>::getDataByDBKey(T dbKey, int thrIdx) {
     size_t id = getId(dbKey);
+    if (deltaReader != NULL) {
+        return (id != DB_ENTRY_NOT_FOUND) ? getDeltaData(id, thrIdx) : NULL;
+    }
     if(compression == COMPRESSED ){
         return (id != DB_ENTRY_NOT_FOUND) ? getDataCompressed(id, thrIdx) : NULL;
     } if(padded) {
@@ -522,6 +580,9 @@ template <typename T> size_t DBReader<T>::getSize() const {
 
 template <typename T> T DBReader<T>::getDbKey (size_t id){
     checkClosed();
+    if (deltaReader != NULL) {
+        return getDeltaDbKey(id, static_cast<T *>(NULL));
+    }
     if (id >= size){
         Debug(Debug::ERROR) << "Invalid database read for id=" << id << ", database index=" << indexFileName << "\n";
         Debug(Debug::ERROR) << "getDbKey: local id (" << id << ") >= db size (" << size << ")\n";
@@ -654,6 +715,9 @@ template <typename T> void DBReader<T>::sortSourceByFileName(){
 }
 
 template <typename T> size_t DBReader<T>::getId (T dbKey){
+    if (deltaReader != NULL) {
+        return getDeltaId(dbKey);
+    }
     size_t id = bsearch(index, size, dbKey);
     if (id2local != NULL) {
         return (id < size && index[id].id == dbKey) ? id2local[id] : DB_ENTRY_NOT_FOUND;
@@ -665,7 +729,7 @@ template <typename T> size_t DBReader<T>::maxCount(char c) {
     checkClosed();
 
     size_t max = 0;
-    if (compression == COMPRESSED) {
+    if (compression == COMPRESSED || deltaReader != NULL) {
         size_t entries = getSize();
 #ifdef OPENMP
         size_t localThreads = std::max(std::min(entries, static_cast<size_t>(threads)), (size_t)1);
@@ -913,6 +977,9 @@ size_t DBReader<T>::getOffset(size_t id) {
         Debug(Debug::ERROR) << "getOffset: local id (" << id << ") >= db size (" << size << ")\n";
         EXIT(EXIT_FAILURE);
     }
+    if (deltaReader != NULL) {
+        return id;
+    }
     if (local2id != NULL) {
         id = local2id[id];
     }
@@ -921,6 +988,9 @@ size_t DBReader<T>::getOffset(size_t id) {
 
 template<typename T>
 size_t DBReader<T>::findNextOffsetid(size_t id) {
+    if (deltaReader != NULL) {
+        return id + 1;
+    }
     size_t idOffset = getOffset(id);
     size_t nextOffset = SIZE_MAX;
     for(size_t i = 0; i < size; i++){
@@ -1153,6 +1223,11 @@ void DBReader<T>::decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize,
         return;
     }
 
+    if (deltaReader != NULL) {
+        Util::decomposeDomain(dbEntries, worldRank, worldSize, startEntry, numEntries);
+        return;
+    }
+
     size_t chunkSize = ceil(static_cast<double>(dataSize) / static_cast<double>(worldSize));
 
     size_t *entriesPerWorker = (size_t*)calloc(worldSize, sizeof(size_t));
@@ -1174,6 +1249,79 @@ void DBReader<T>::decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize,
         *startEntry += entriesPerWorker[j];
     }
     free(entriesPerWorker);
+}
+
+template <typename T>
+char *DBReader<T>::getDeltaData(size_t id, int thrIdx) {
+    checkClosed();
+    size_t len = 0;
+    const char *ptr = NULL;
+    if (deltaMode == DELTA_SEQ) {
+        ptr = deltaReader->getSequence(static_cast<DBKeyType>(id), thrIdx, len);
+    } else if (deltaMode == DELTA_HDR) {
+        ptr = deltaReader->getHeader(static_cast<DBKeyType>(id), thrIdx, len);
+    } else if (deltaMode == DELTA_ALN) {
+        ptr = deltaReader->getAlignmentBlock(id, thrIdx, len);
+    }
+    return const_cast<char *>(ptr);
+}
+
+template <typename T>
+size_t DBReader<T>::getDeltaEntryLen(size_t id) {
+    checkClosed();
+    if (deltaMode == DELTA_SEQ) {
+        return deltaReader->getSequenceLen(static_cast<DBKeyType>(id)) + 2; // trailing "\n\0"
+    }
+    if (deltaMode == DELTA_HDR) {
+        return deltaReader->getHeaderLen(static_cast<DBKeyType>(id)) + 1;   // includes '\n', + trailing '\0'
+    }
+    if (deltaMode == DELTA_ALN) {
+        return deltaReader->getAlignmentBlockLen(id) + 1;                   // trailing '\0'
+    }
+    return 0;
+}
+
+template <typename T>
+size_t DBReader<T>::getDeltaSeqLen(size_t id) {
+    size_t entryLen = getDeltaEntryLen(id);
+    return (entryLen >= 2) ? (entryLen - 2) : 0;
+}
+
+template <typename T>
+size_t DBReader<T>::getDeltaId(DBKeyType dbKey) {
+    if (deltaMode == DELTA_ALN) {
+        return (deltaBDbr != NULL) ? deltaBDbr->getId(dbKey) : DB_ENTRY_NOT_FOUND;
+    }
+    return (static_cast<size_t>(dbKey) < size) ? static_cast<size_t>(dbKey) : DB_ENTRY_NOT_FOUND;
+}
+
+template <typename T>
+size_t DBReader<T>::getDeltaId(const std::string &) {
+    return DB_ENTRY_NOT_FOUND;
+}
+
+template <typename T>
+DBKeyType DBReader<T>::getDeltaDbKey(size_t id, DBKeyType *) {
+    if (deltaMode == DELTA_ALN) {
+        return (deltaBDbr != NULL) ? deltaBDbr->getDbKey(id) : 0;
+    }
+    return static_cast<DBKeyType>(id);
+}
+
+template <typename T>
+std::string DBReader<T>::getDeltaDbKey(size_t, std::string *) {
+    return std::string();
+}
+
+template <typename T>
+void DBReader<T>::closeDelta() {
+    delete deltaReader;
+    deltaReader = NULL;
+    if (deltaBDbr != NULL) {
+        deltaBDbr->close();
+        delete deltaBDbr;
+        deltaBDbr = NULL;
+    }
 }
 
 template class DBReader<DBKeyType>;

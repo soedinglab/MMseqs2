@@ -320,6 +320,45 @@ int main() {
     check(reader.getSequence(static_cast<DBKeyType>(meta.totalMembers), 0, dummyLen) == NULL, "OOB seq NULL");
     check(reader.getHeader(static_cast<DBKeyType>(meta.totalMembers + 99), 0, dummyLen) == NULL, "OOB hdr NULL");
 
+    // 3. Verify transparent DBReader (DELTA_SEQ, DELTA_HDR, DELTA_ALN) contracts
+    {
+        DBReader<DBKeyType> *dSeq = PrefilteringIndexReader::openNewDeltaReader(&idxDbr, DBReader<DBKeyType>::DELTA_SEQ, 2, false);
+        DBReader<DBKeyType> *dHdr = PrefilteringIndexReader::openNewDeltaReader(&idxDbr, DBReader<DBKeyType>::DELTA_HDR, 2, false);
+        DBReader<DBKeyType> *dAln = PrefilteringIndexReader::openNewDeltaReader(&idxDbr, DBReader<DBKeyType>::DELTA_ALN, 2, false);
+        check(dSeq != NULL && dHdr != NULL && dAln != NULL, "open delta DBReaders");
+        check(!dSeq->isCompressed(), "DELTA_SEQ not compressed");
+        check(dSeq->getSize() == cSeqs.size() && dHdr->getSize() == cSeqs.size(), "delta seq/hdr size");
+        check(dAln->getSize() == static_cast<size_t>(nClusters), "delta aln size");
+
+        for (DBKeyType k : allKeys) {
+            int origId = newToOldMap[k];
+            check(dSeq->getId(k) == k && dSeq->getDbKey(k) == k, "DELTA_SEQ id/key");
+            check(dSeq->getSeqLen(k) == cSeqs[origId].size(), "DELTA_SEQ getSeqLen");
+            check(dSeq->getEntryLen(k) == cSeqs[origId].size() + 2, "DELTA_SEQ getEntryLen");
+            const char *sd = dSeq->getData(k, 0);
+            check(memcmp(sd, cSeqs[origId].data(), cSeqs[origId].size()) == 0 && sd[cSeqs[origId].size()] == '\n', "DELTA_SEQ getData");
+
+            // DELTA_HDR: getSeqLen must exclude trailing '\n' (matching standard DBReader contract)
+            const std::string &hdr = cHdrs[origId];
+            check(dHdr->getSeqLen(k) == hdr.size() - 1, "DELTA_HDR getSeqLen excludes newline");
+            check(dHdr->getEntryLen(k) == hdr.size() + 1, "DELTA_HDR getEntryLen includes null");
+            const char *hd = dHdr->getData(k, 0);
+            check(memcmp(hd, hdr.data(), hdr.size()) == 0, "DELTA_HDR getData");
+        }
+
+        // Verify DELTA_ALN formatted block round-trips via Matcher::readAlignmentResults with valid cov & alnLen
+        std::vector<Matcher::result_t> parsed;
+        Matcher::readAlignmentResults(parsed, dAln->getData(1, 0), false);
+        check(parsed.size() == 1, "DELTA_ALN cluster 1 count");
+        check(parsed[0].qcov > 0.99f && parsed[0].dbcov > 0.95f, "DELTA_ALN valid qcov/dbcov");
+        check(parsed[0].alnLength == clusterEdges[1][0].btUncomp.size(), "DELTA_ALN valid alnLength");
+        check(parsed[0].backtrace == clusterEdges[1][0].btUncomp, "DELTA_ALN exact backtrace");
+
+        dSeq->close(); delete dSeq;
+        dHdr->close(); delete dHdr;
+        dAln->close(); delete dAln;
+    }
+
     bDbr->close();
     delete bDbr;
     idxDbr.close();

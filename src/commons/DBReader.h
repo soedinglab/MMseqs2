@@ -19,6 +19,10 @@
 #define ZSTD_STATIC_LINKING_ONLY // ZSTD_findDecompressedSize
 #include <zstd.h>
 
+namespace ClusterDelta {
+class Reader;
+}
+
 struct DBFiles {
     enum Files {
         DATA              = (1ull << 0),
@@ -192,6 +196,15 @@ public:
     DBReader(Index* index, size_t size, size_t aaDbSize, T lastKey,
              int dbType, unsigned int maxSeqLen, int threads);
 
+    static const int DELTA_NONE = 0;
+    static const int DELTA_SEQ  = 1;
+    static const int DELTA_HDR  = 2;
+    static const int DELTA_ALN  = 3;
+
+    DBReader(ClusterDelta::Reader *delta, int deltaMode, DBReader<DBKeyType> *bDbr, int threads);
+
+    ClusterDelta::Reader *getDeltaReader() const { return deltaReader; }
+
     void setDataFile(const char* dataFileName);
 
     virtual ~DBReader();
@@ -235,6 +248,9 @@ public:
 
 
     size_t getSeqLen(size_t id){
+        if (deltaReader != NULL) {
+            return getDeltaSeqLen(id);
+        }
         if (id >= size){
             Debug(Debug::ERROR) << "Invalid database read for id=" << id << ", database index=" << indexFileName << "\n";
             Debug(Debug::ERROR) << "getSeqLen: local id (" << id << ") >= db size (" << size << ")\n";
@@ -257,6 +273,9 @@ public:
     }
 
     size_t getEntryLen(size_t id){
+        if (deltaReader != NULL) {
+            return getDeltaEntryLen(id);
+        }
         if (id >= size){
             Debug(Debug::ERROR) << "Invalid database read for id=" << id << ", database index=" << indexFileName << "\n";
             Debug(Debug::ERROR) << "getEntryLen: local id (" << id << ") >= db size (" << size << ")\n";
@@ -560,6 +579,19 @@ private:
 
     // needed to prevent the compiler from optimizing away the loop
     char magicBytes;
+
+    ClusterDelta::Reader *deltaReader;
+    DBReader<DBKeyType> *deltaBDbr;
+    int deltaMode;
+
+    char *getDeltaData(size_t id, int thrIdx = -1);
+    size_t getDeltaSeqLen(size_t id);
+    size_t getDeltaEntryLen(size_t id);
+    size_t getDeltaId(DBKeyType dbKey);
+    size_t getDeltaId(const std::string &dbKey);
+    DBKeyType getDeltaDbKey(size_t id, DBKeyType *);
+    std::string getDeltaDbKey(size_t id, std::string *);
+    void closeDelta();
 
 };
 

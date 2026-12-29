@@ -71,6 +71,8 @@ public:
 
     static DBReader<DBKeyType> *openNewReader(DBReader<DBKeyType> *dbr, unsigned int dataIdx, unsigned int indexIdx, bool includeData, int threads, bool touchIndex, bool touchData);
 
+    static DBReader<DBKeyType> *openNewDeltaReader(DBReader<DBKeyType> *dbr, int deltaMode, int threads, bool touchData);
+
     static SequenceLookup *getSequenceLookup(unsigned int split, DBReader<DBKeyType> *dbr, int preloadMode);
 
     static IndexTable *getIndexTable(unsigned int split, DBReader<DBKeyType> *dbr, int preloadMode);

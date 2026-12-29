@@ -15,6 +15,7 @@
 #include "FastSort.h"
 #include "IntervalArray.h"
 #include "IndexReader.h"
+#include "ClusterDelta.h"
 #include "Masker.h"
 
 #include <stack>
@@ -203,9 +204,10 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
             bRepReader = bRepReaderIdx->sequenceReader;
         }
         DBReader<DBKeyType> *sharedIndex = (par.db2 == par.db4) ? cReaderIdx->index : NULL;
+        bool touchBc = touch && !(sharedIndex != NULL && needCSeq && ClusterDelta::Reader::hasClusterDelta(sharedIndex));
         resultBcReaderIdx = new IndexReader(par.db4, par.threads,
                                             IndexReader::ALIGNMENTS,
-                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                            (touchBc) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
                                             DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA, "",
                                             sharedIndex);
         resultBcReader = resultBcReaderIdx->sequenceReader;
@@ -225,6 +227,8 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
             resultBcReader->readMmapedDataInMemory();
         }
     }
+    const ClusterDelta::Reader *deltaBcReader = resultBcReader->getDeltaReader();
+
     const int cSeqDbType = (cReader != NULL) ? cReader->getDbtype() : FileUtil::parseDbType(par.db2.c_str());
     const int bRepDbType = (bRepReader != NULL) ? bRepReader->getDbtype() : cSeqDbType;
     if (Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_HMM_PROFILE) && Parameters::isEqualDbtype(cSeqDbType, Parameters::DBTYPE_HMM_PROFILE)) {
@@ -324,6 +328,8 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
 
         std::vector<Matcher::result_t> resultsBc;
         resultsBc.reserve(300);
+        std::vector<ClusterDelta::DecodedMember> deltaMembers;
+        std::vector<std::pair<DBKeyType, size_t>> deltaSeqLookup;
         std::vector<int> bCols;
         if (isRepRescore) {
             bCols.reserve(par.maxSeqLen + 1);
@@ -374,7 +380,23 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                     Debug(Debug::WARNING) << "Missing alignments for sequence " << bResKey << "\n";
                     continue;
                 }
-                Matcher::readAlignmentResults(resultsBc, resultBcReader->getData(bResId, thread_idx), false);
+                if (deltaBcReader != NULL) {
+                    deltaBcReader->decodeCluster(bResId, true, false, thread_idx, deltaMembers, needCSeq);
+                    resultsBc.clear();
+                    resultsBc.reserve(deltaMembers.size());
+                    for (size_t k = 0; k < deltaMembers.size(); ++k) {
+                        ClusterDelta::DecodedMember &m = deltaMembers[k];
+                        float qcov = m.hasAln ? SmithWaterman::computeCov(m.qStart, m.qEnd, m.qLen) : 0.0f;
+                        float dbcov = m.hasAln ? SmithWaterman::computeCov(m.tStart, m.tEnd, m.tLen) : 0.0f;
+                        unsigned int alnLen = m.hasAln ? static_cast<unsigned int>(m.backtrace.size()) : 0;
+                        resultsBc.emplace_back(m.cKey, m.score, qcov, dbcov, m.seqId, m.evalue, alnLen,
+                                               m.qStart, m.qEnd, m.qLen, m.tStart, m.tEnd, m.tLen,
+                                               m.hasAln ? std::move(m.backtrace) : std::string());
+                    }
+                } else {
+                    Matcher::readAlignmentResults(resultsBc, resultBcReader->getData(bResId, thread_idx), false);
+                }
+                const bool needDeltaSeqLookup = (deltaBcReader != NULL && filterBc && (returnAlnRes == false || isLocalRescore));
                 if (filterBc) {
                     bool hasRep = false;
                     size_t repIdx = 0;
@@ -385,25 +407,41 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                             EXIT(EXIT_FAILURE);
                         }
                         if (hasRep == false && resultBc.seqId == 1.0 && resultBc.qcov == 1.0) {
-                            DBKeyType bSeqKey = resultBc.dbKey;
-                            size_t bSeqId = cReader->getId(bSeqKey);
-                            if (bSeqId == DB_ENTRY_NOT_FOUND) {
-                                Debug(Debug::ERROR) << "Invalid representative sequence key " << bSeqKey << ".\n";
-                                EXIT(EXIT_FAILURE);
+                            if (deltaBcReader != NULL) {
+                                bSeq->mapSequence(k, resultBc.dbKey, deltaMembers[k].seq.c_str(), deltaMembers[k].seq.size());
+                            } else {
+                                DBKeyType bSeqKey = resultBc.dbKey;
+                                size_t bSeqId = cReader->getId(bSeqKey);
+                                if (bSeqId == DB_ENTRY_NOT_FOUND) {
+                                    Debug(Debug::ERROR) << "Invalid representative sequence key " << bSeqKey << ".\n";
+                                    EXIT(EXIT_FAILURE);
+                                }
+                                bSeq->mapSequence(bSeqId, bSeqKey, cReader->getData(bSeqId, thread_idx), cReader->getSeqLen(bSeqId));
                             }
-                            bSeq->mapSequence(bSeqId, bSeqKey, cReader->getData(bSeqId, thread_idx), cReader->getSeqLen(bSeqId));
                             hasRep = true;
                             repIdx = k;
                         } else {
-                            DBKeyType cSeqKey = resultBc.dbKey;
-                            size_t cSeqId = cReader->getId(cSeqKey);
-                            if (cSeqId == DB_ENTRY_NOT_FOUND) {
-                                Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
-                                EXIT(EXIT_FAILURE);
+                            if (deltaBcReader != NULL) {
+                                cSeq.mapSequence(k, resultBc.dbKey, deltaMembers[k].seq.c_str(), deltaMembers[k].seq.size());
+                            } else {
+                                DBKeyType cSeqKey = resultBc.dbKey;
+                                size_t cSeqId = cReader->getId(cSeqKey);
+                                if (cSeqId == DB_ENTRY_NOT_FOUND) {
+                                    Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
+                                    EXIT(EXIT_FAILURE);
+                                }
+                                cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
                             }
-                            cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
                             subSeqSet.emplace_back(cSeq.numSequence, cSeq.numSequence + cSeq.L);
                         }
+                    }
+                    if (needDeltaSeqLookup) {
+                        deltaSeqLookup.clear();
+                        deltaSeqLookup.reserve(deltaMembers.size());
+                        for (size_t k = 0; k < deltaMembers.size(); ++k) {
+                            deltaSeqLookup.emplace_back(deltaMembers[k].cKey, k);
+                        }
+                        std::sort(deltaSeqLookup.begin(), deltaSeqLookup.end());
                     }
                     if (hasRep == true) {
                         Matcher::result_t query = resultsBc[repIdx];
@@ -448,12 +486,26 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                         continue;
                     }
                     if (returnAlnRes == false || isLocalRescore) {
-                        size_t cSeqId = cReader->getId(cSeqKey);
-                        if (cSeqId == DB_ENTRY_NOT_FOUND) {
-                            Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
-                            EXIT(EXIT_FAILURE);
+                        if (deltaBcReader != NULL) {
+                            size_t mIdx = k;
+                            if (needDeltaSeqLookup) {
+                                auto lit = std::lower_bound(deltaSeqLookup.begin(), deltaSeqLookup.end(),
+                                                            std::make_pair(cSeqKey, static_cast<size_t>(0)));
+                                if (lit == deltaSeqLookup.end() || lit->first != cSeqKey) {
+                                    Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
+                                    EXIT(EXIT_FAILURE);
+                                }
+                                mIdx = lit->second;
+                            }
+                            cSeq.mapSequence(mIdx, cSeqKey, deltaMembers[mIdx].seq.c_str(), deltaMembers[mIdx].seq.size());
+                        } else {
+                            size_t cSeqId = cReader->getId(cSeqKey);
+                            if (cSeqId == DB_ENTRY_NOT_FOUND) {
+                                Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
+                                EXIT(EXIT_FAILURE);
+                            }
+                            cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
                         }
-                        cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
                     }
                     if (isLocalRescore) {
                         rescoreResultByBacktrace(resultAc, aSeq, cSeq, subMat, compositionBias, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());

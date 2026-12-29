@@ -45,6 +45,9 @@ public:
                 } else if (databaseType & SRC_SEQUENCES) {
                     sequenceReader = PrefilteringIndexReader::openNewReader(index,
                                                                             PrefilteringIndexReader::DBR2DATA, PrefilteringIndexReader::DBR2INDEX, dataMode & DBReader<DBKeyType>::USE_DATA, threads, touchIndex, touchData);
+                    if (sequenceReader == NULL) {
+                        sequenceReader = PrefilteringIndexReader::openNewDeltaReader(index, DBReader<DBKeyType>::DELTA_SEQ, threads, touchData);
+                    }
                 } else if (databaseType & SEQUENCES) {
                     sequenceReader = PrefilteringIndexReader::openNewReader(index,
                                                                             PrefilteringIndexReader::DBR1DATA, PrefilteringIndexReader::DBR1INDEX, dataMode & DBReader<DBKeyType>::USE_DATA, threads, touchIndex, touchData);
@@ -54,6 +57,9 @@ public:
                                                                                   PrefilteringIndexReader::HDR2DATA,
                                                                                   PrefilteringIndexReader::HDR2INDEX,
                                                                                   threads, touchIndex, touchData);
+                    if (sequenceReader == NULL) {
+                        sequenceReader = PrefilteringIndexReader::openNewDeltaReader(index, DBReader<DBKeyType>::DELTA_HDR, threads, touchData);
+                    }
                 } else if (databaseType & HEADERS) {
                     sequenceReader = PrefilteringIndexReader::openNewHeaderReader(index,
                                                                                   PrefilteringIndexReader::HDR1DATA,
@@ -65,6 +71,9 @@ public:
                                                                             PrefilteringIndexReader::ALNINDEX,
                                                                             dataMode & DBReader<DBKeyType>::USE_DATA,
                                                                             threads, touchIndex, touchData);
+                    if (sequenceReader == NULL) {
+                        sequenceReader = PrefilteringIndexReader::openNewDeltaReader(index, DBReader<DBKeyType>::DELTA_ALN, threads, touchData);
+                    }
                 }
                 if (sequenceReader == NULL) {
                     Debug(Debug::INFO) << "Index does not contain plain sequences. Using normal database instead.\n";

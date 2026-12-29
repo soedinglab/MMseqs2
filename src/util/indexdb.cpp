@@ -43,6 +43,16 @@ std::string findIncompatibleParameter(DBReader<DBKeyType>& index, const Paramete
     return "";
 }
 
+static DBReader<DBKeyType> *openHeaderReader(const std::string &h, const std::string &hIdx,
+                                             int threads, bool optional) {
+    if (optional && !FileUtil::fileExists((h + ".dbtype").c_str())) {
+        return NULL;
+    }
+    DBReader<DBKeyType> *r = new DBReader<DBKeyType>(h.c_str(), hIdx.c_str(), threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+    r->open(DBReader<DBKeyType>::NOSORT);
+    return r;
+}
+
 int indexdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     setIndexDbDefaults(&par);
@@ -176,17 +186,19 @@ int indexdb(int argc, const char **argv, const Command &command) {
     }
 
     if (recreate) {
-        auto openHdr = [&](const std::string &h, const std::string &hIdx) -> DBReader<DBKeyType> * {
-            if (useClusterDelta && !FileUtil::fileExists((h + ".dbtype").c_str())) {
-                return NULL;
+        DBReader<DBKeyType> *hdbr1 = NULL;
+        DBReader<DBKeyType> *hdbr2 = NULL;
+        if (!noHeaders) {
+            if (useClusterDelta) {
+                hdbr1 = openHeaderReader(par.hdr1, par.hdr1Index, par.threads, true);
+                hdbr2 = openHeaderReader(hdr1, hdr1Index, par.threads, true);
+            } else {
+                hdbr1 = openHeaderReader(hdr1, hdr1Index, par.threads, false);
+                if (!sameDB && !ppDB) {
+                    hdbr2 = openHeaderReader(par.hdr2, par.hdr2Index, par.threads, false);
+                }
             }
-            DBReader<DBKeyType> *r = new DBReader<DBKeyType>(h.c_str(), hIdx.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-            r->open(DBReader<DBKeyType>::NOSORT);
-            return r;
-        };
-        DBReader<DBKeyType> *hdbr1 = noHeaders ? NULL : openHdr(useClusterDelta ? par.hdr1 : hdr1, useClusterDelta ? par.hdr1Index : hdr1Index);
-        DBReader<DBKeyType> *hdbr2 = (!noHeaders && (useClusterDelta || (!sameDB && !ppDB)))
-            ? openHdr(useClusterDelta ? hdr1 : par.hdr2, useClusterDelta ? hdr1Index : par.hdr2Index) : NULL;
+        }
 
         DBReader<DBKeyType> *alndbr = NULL;
         if (ppDB == true && noAlignment == false) {
