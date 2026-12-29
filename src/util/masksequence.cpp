@@ -30,7 +30,7 @@ int masksequence(int argc, const char **argv, const Command& command) {
 
     // need to prune low scoring k-mers through masking
 
-    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, reader.getDbtype());
+    DBWriter writer(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, reader.getDecodedDbtype());
     writer.open();
 #pragma omp parallel
     {

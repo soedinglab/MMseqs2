@@ -17,7 +17,7 @@ const bool tsvOut, const std::string &mappingFile, const std::string &userStrToA
 
     const bool shouldCompress = tsvOut == false && compressed == true;
     // TODO: does generic db make more sense than copying db type here?
-    const int dbType = tsvOut == true ? Parameters::DBTYPE_OMIT_FILE : reader.getDbtype();
+    const int dbType = tsvOut == true ? Parameters::DBTYPE_OMIT_FILE : reader.getDecodedDbtype();
     DBWriter writer(db2.c_str(), db2Index.c_str(), threads, shouldCompress, dbType);
     writer.open();
     const bool shouldWriteNullByte = !tsvOut;

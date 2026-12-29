@@ -16,7 +16,7 @@ int reverseseq(int argn, const char **argv, const Command& command) {
     DBReader<DBKeyType> seqReader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA);
     seqReader.open(DBReader<DBKeyType>::LINEAR_ACCCESS);
 
-    DBWriter revSeqWriter(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, seqReader.getDbtype());
+    DBWriter revSeqWriter(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, seqReader.getDecodedDbtype());
     revSeqWriter.open();
     Debug::Progress progress(seqReader.getSize());
 

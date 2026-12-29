@@ -23,6 +23,7 @@ set(TESTS
         TestPSSM.cpp
         TestPSSMPrune.cpp
         TestDBReaderZstd.cpp
+        TestGpuDbDecode.cpp
         TestReduceMatrix.cpp
         TestScoreMatrixSerialization.cpp
         TestSequenceIndex.cpp

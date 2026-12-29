@@ -21,7 +21,7 @@ int result2repseq(int argc, const char **argv, const Command &command) {
     DBReader<DBKeyType> resultReader(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
     resultReader.open(DBReader<DBKeyType>::LINEAR_ACCCESS);
 
-    DBWriter resultWriter(par.db3.c_str(), par.db3Index.c_str(), par.threads, par.compressed, seqReader.getDbtype());
+    DBWriter resultWriter(par.db3.c_str(), par.db3Index.c_str(), par.threads, par.compressed, seqReader.getDecodedDbtype());
     resultWriter.open();
 
     Debug::Progress progress(resultReader.getSize());
