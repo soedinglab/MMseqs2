@@ -18,6 +18,8 @@
 #include <omp.h>
 #endif
 
+static int computeExactMinScore(EvalueComputation &evaluer, double evalThr, size_t qLen);
+
 Alignment::Alignment(const std::string &querySeqDB, const std::string &targetSeqDB,
                      const std::string &prefDB, const std::string &prefDBIndex,
                      const std::string &outDB, const std::string &outDBIndex, const Parameters &par, const bool lcaAlign) :
@@ -266,7 +268,8 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
     const bool isQueryProfile = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
     const size_t minSwipeBatch = SwipeAligner::minBatchSize();
     const bool isSwipeEnabled = (SwipeAligner::isSupported()
-                                 && wrappedScoring == false && gapOpen >= gapExtend
+                                 && wrappedScoring == false && correlationScoreWeight == 0.0f
+                                 && gapOpen >= gapExtend
                                  && gapOpen <= INT8_MAX && gapExtend <= INT8_MAX
                                  && m->alphabetSize <= SwipeAligner::MAX_LETTERS
                                  && maxAccept >= minSwipeBatch && maxReject >= minSwipeBatch
@@ -335,6 +338,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
             std::vector<const unsigned char *> swipeTargets;
             std::vector<int> swipeLengths;
             std::vector<s_align> swipeAlignments;
+            AltAliBuffers altBuf;
 
             const char* words[10];
 
@@ -376,13 +380,8 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                 unsigned int rejected = 0;
                 bool swipeQueryInit = false;
                 bool matcherQueryInit = (swipeAligner == NULL);
-                int exactSMin = 0;
-                if (swipeAligner != NULL && *data != '\0' && evalThr > 0.0 && evaluer.computeEvalue(0, origQueryLen) > evalThr) {
-                    int s = std::max(1, evaluer.minScore(evalThr, origQueryLen));
-                    while (s > 1 && evaluer.computeEvalue(s - 1, origQueryLen) <= evalThr) s--;
-                    while (s < 1000000 && evaluer.computeEvalue(s, origQueryLen) > evalThr) s++;
-                    exactSMin = s;
-                }
+                int exactSMin = (swipeAligner != NULL && *data != '\0')
+                                    ? computeExactMinScore(evaluer, evalThr, origQueryLen) : 0;
                 while (*data != '\0' && passedNum < maxAccept && rejected < maxReject) {
                     const size_t remBudget = std::min<size_t>(maxAccept - passedNum, maxReject - rejected);
                     const size_t maxBatch = (swipeAligner != NULL && remBudget >= minSwipeBatch) ? std::min<size_t>(512, remBudget) : 1;
@@ -510,7 +509,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                         matcher.initQuery(&qSeq);
                         matcherQueryInit = true;
                     }
-                    computeAlternativeAlignment(queryDbKey, dbSeq, swResults, matcher, covThr, evalThr, swMode, thread_idx);
+                    computeAlternativeAlignment(queryDbKey, qSeq, dbSeq, swResults, matcher, swipeAligner, swipeQueryInit, altBuf, exactSMin, covThr, evalThr, swMode, thread_idx);
                 }
 
                 if (swResults.size() > 1) {
@@ -544,7 +543,8 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                     }
 
                     if (altAlignment > 0) {
-                        computeAlternativeAlignment(queryDbKey, dbSeq, swRealignResults, *realigner, realignCov, FLT_MAX, realignSwMode, thread_idx);
+                        bool dummySwipeInit = false;
+                        computeAlternativeAlignment(queryDbKey, qSeq, dbSeq, swRealignResults, *realigner, NULL, dummySwipeInit, altBuf, 0, realignCov, FLT_MAX, realignSwMode, thread_idx);
                     }
 
                     if (swRealignResults.size() > 1) {
@@ -680,36 +680,150 @@ bool Alignment::checkCriteria(Matcher::result_t &res, bool isIdentity, double ev
     }
 }
 
-void Alignment::computeAlternativeAlignment(DBKeyType queryDbKey, Sequence &dbSeq, std::vector<Matcher::result_t> &swResults,
-                                            Matcher &matcher, float covThr, float evalThr, int swMode, int thread_idx) {
-    const unsigned char xIndex = m->aa2num[static_cast<int>('X')];
-    const size_t firstItResSize = swResults.size();
-    for (size_t i = 0; i < firstItResSize; i++) {
-        const bool isIdentity = (queryDbKey == swResults[i].dbKey && (includeIdentity || sameQTDB)) ? true : false;
-        if (isIdentity == true || swResults[i].dbEndPos == -1) {
-            continue;
-        }
-        size_t dbId = tdbr->getId(swResults[i].dbKey);
-        char *dbSeqData = tdbr->getData(dbId, thread_idx);
-        if (dbSeqData == NULL) {
-            Debug(Debug::ERROR) << "Sequence " << swResults[i].dbKey << " is required in the prefiltering, but is not contained in the target sequence database!\nPlease check your database.\n";
-            EXIT(EXIT_FAILURE);
-        }
+static int computeExactMinScore(EvalueComputation &evaluer, double evalThr, size_t qLen) {
+    if (evalThr <= 0.0 || evaluer.computeEvalue(0, qLen) <= evalThr) {
+        return 0;
+    }
+    int s = std::max(1, evaluer.minScore(evalThr, qLen));
+    while (s > 1 && evaluer.computeEvalue(s - 1, qLen) <= evalThr) s--;
+    while (s < 1000000 && evaluer.computeEvalue(s, qLen) > evalThr) s++;
+    return s;
+}
 
-        dbSeq.mapSequence(dbId, swResults[i].dbKey, dbSeqData, tdbr->getSeqLen(dbId));
-        for (int pos = swResults[i].dbStartPos; pos <= swResults[i].dbEndPos; ++pos) {
+static int maxProfileSubScore(const Sequence &qSeq) {
+    if (!Parameters::isEqualDbtype(qSeq.getSequenceType(), Parameters::DBTYPE_HMM_PROFILE)) {
+        return 0;
+    }
+    int maxScore = 0;
+    const int8_t *pm = qSeq.profile_for_alignment;
+    const size_t n = static_cast<size_t>(qSeq.L) * Sequence::PROFILE_AA_SIZE;
+    for (size_t idx = 0; idx < n; ++idx) {
+        if (pm[idx] > maxScore) maxScore = pm[idx];
+    }
+    return maxScore;
+}
+
+void Alignment::loadTargetSequence(Sequence &dbSeq, DBKeyType dbKey, int thread_idx) {
+    size_t dbId = tdbr->getId(dbKey);
+    char *dbSeqData = tdbr->getData(dbId, thread_idx);
+    if (dbSeqData == NULL) {
+        Debug(Debug::ERROR) << "Sequence " << dbKey << " is required in the prefiltering, but is not contained in the target sequence database!\nPlease check your database.\n";
+        EXIT(EXIT_FAILURE);
+    }
+    dbSeq.mapSequence(dbId, dbKey, dbSeqData, tdbr->getSeqLen(dbId));
+}
+
+void Alignment::runAlternativeAlignments(Sequence &dbSeq, std::vector<Matcher::result_t> &swResults, Matcher &matcher,
+                                         const s_align *fw, float covThr, double evalThr, int swMode, unsigned char xIndex) {
+    for (int altAli = 0; altAli < altAlignment; altAli++) {
+        Matcher::result_t res = matcher.getSWResult(&dbSeq, INT_MAX, false, covMode, covThr, evalThr, swMode, seqIdMode,
+                                                    false, false, (altAli == 0) ? fw : NULL);
+        if (res.dbEndPos == -1 || !checkCriteria(res, false, evalThr, seqIdThr, alnLenThr, covMode, covThr)) {
+            break;
+        }
+        swResults.emplace_back(res);
+        for (int pos = res.dbStartPos; pos <= res.dbEndPos; ++pos) {
             dbSeq.numSequence[pos] = xIndex;
         }
-        bool nextAlignment = true;
-        for (int altAli = 0; altAli < altAlignment && nextAlignment; altAli++) {
-            Matcher::result_t res = matcher.getSWResult(&dbSeq, INT_MAX, false, covMode, covThr, evalThr, swMode, seqIdMode, isIdentity);
-            nextAlignment = res.dbEndPos != -1 && checkCriteria(res, isIdentity, evalThr, seqIdThr, alnLenThr, covMode, covThr);
-            if (nextAlignment == true) {
-                swResults.emplace_back(res);
-                for (int pos = res.dbStartPos; pos <= res.dbEndPos; pos++) {
-                    dbSeq.numSequence[pos] = xIndex;
-                }
+    }
+}
+
+void Alignment::computeAlternativeAlignment(DBKeyType queryDbKey, Sequence &qSeq, Sequence &dbSeq,
+                                            std::vector<Matcher::result_t> &swResults, Matcher &matcher,
+                                            SwipeAligner *swipeAligner, bool &swipeQueryInit,
+                                            AltAliBuffers &altBuf,
+                                            int exactSMin, float covThr, double evalThr, int swMode, int thread_idx) {
+    const unsigned char xIndex = m->aa2num[static_cast<int>('X')];
+    const size_t firstItResSize = swResults.size();
+    const int maxQuerySubScore = (exactSMin > 0 && correlationScoreWeight == 0.0f) ? maxProfileSubScore(qSeq) : 0;
+
+    std::vector<size_t> &candIndices = altBuf.candIndices;
+    candIndices.clear();
+    if (candIndices.capacity() < firstItResSize) {
+        candIndices.reserve(firstItResSize);
+    }
+    for (size_t i = 0; i < firstItResSize; ++i) {
+        const bool isIdentity = (queryDbKey == swResults[i].dbKey && (includeIdentity || sameQTDB));
+        if (isIdentity || swResults[i].dbEndPos == -1) {
+            continue;
+        }
+        if (maxQuerySubScore > 0) {
+            int unmasked = swResults[i].dbStartPos + std::max(0, static_cast<int>(swResults[i].dbLen) - 1 - swResults[i].dbEndPos);
+            if (static_cast<int64_t>(unmasked) * maxQuerySubScore < exactSMin) {
+                continue;
             }
         }
+        candIndices.push_back(i);
+    }
+
+    const size_t minSwipeBatch = (swipeAligner != NULL) ? SwipeAligner::minBatchSize() : SIZE_MAX;
+    if (swipeAligner != NULL && candIndices.size() >= minSwipeBatch && exactSMin > 0) {
+        if (swipeQueryInit == false) {
+            swipeAligner->initQuery(&qSeq);
+            swipeQueryInit = true;
+        }
+        std::vector<unsigned char> &maskedBuf = altBuf.maskedBuf;
+        std::vector<size_t> &maskedOffsets = altBuf.maskedOffsets;
+        std::vector<int> &maskedLens = altBuf.maskedLens;
+        std::vector<const unsigned char *> &ptrs = altBuf.ptrs;
+        std::vector<s_align> &fwd = altBuf.fwd;
+        if (maskedOffsets.capacity() < 512) {
+            maskedOffsets.reserve(512);
+            maskedLens.reserve(512);
+            ptrs.reserve(512);
+            fwd.reserve(512);
+        }
+
+        for (size_t base = 0; base < candIndices.size(); base += 512) {
+            size_t end = std::min(candIndices.size(), base + 512);
+            size_t cnt = end - base;
+            maskedBuf.clear();
+            maskedOffsets.clear();
+            maskedLens.clear();
+            for (size_t k = base; k < end; ++k) {
+                const Matcher::result_t &orig = swResults[candIndices[k]];
+                loadTargetSequence(dbSeq, orig.dbKey, thread_idx);
+                size_t off = maskedBuf.size();
+                maskedOffsets.push_back(off);
+                maskedLens.push_back(dbSeq.L);
+                maskedBuf.insert(maskedBuf.end(), dbSeq.numSequence, dbSeq.numSequence + dbSeq.L);
+                int mStart = std::max(0, orig.dbStartPos);
+                int mEnd = std::min(dbSeq.L - 1, orig.dbEndPos);
+                for (int pos = mStart; pos <= mEnd; ++pos) {
+                    maskedBuf[off + pos] = xIndex;
+                }
+            }
+            ptrs.resize(cnt);
+            for (size_t k = 0; k < cnt; ++k) {
+                ptrs[k] = maskedBuf.data() + maskedOffsets[k];
+            }
+            fwd.resize(cnt);
+            swipeAligner->alignForward(cnt, ptrs.data(), maskedLens.data(), fwd.data(), exactSMin);
+
+            for (size_t k = 0; k < cnt; ++k) {
+                const s_align *fw = (fwd[k].word < 2) ? &fwd[k] : NULL;
+                if (fw != NULL && static_cast<int>(fw->score1) < exactSMin) {
+                    continue;
+                }
+                const Matcher::result_t &orig = swResults[candIndices[base + k]];
+                loadTargetSequence(dbSeq, orig.dbKey, thread_idx);
+                int mStart = std::max(0, orig.dbStartPos);
+                int mEnd = std::min(dbSeq.L - 1, orig.dbEndPos);
+                for (int pos = mStart; pos <= mEnd; ++pos) {
+                    dbSeq.numSequence[pos] = xIndex;
+                }
+                runAlternativeAlignments(dbSeq, swResults, matcher, fw, covThr, evalThr, swMode, xIndex);
+            }
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < candIndices.size(); i++) {
+        const Matcher::result_t &orig = swResults[candIndices[i]];
+        loadTargetSequence(dbSeq, orig.dbKey, thread_idx);
+        for (int pos = orig.dbStartPos; pos <= orig.dbEndPos; ++pos) {
+            dbSeq.numSequence[pos] = xIndex;
+        }
+        runAlternativeAlignments(dbSeq, swResults, matcher, NULL, covThr, evalThr, swMode, xIndex);
     }
 }

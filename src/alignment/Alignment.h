@@ -7,6 +7,8 @@
 #include "BaseMatrix.h"
 #include "Matcher.h"
 
+class SwipeAligner;
+
 class Alignment {
 public:
     Alignment(const std::string &querySeqDB,
@@ -122,9 +124,25 @@ private:
 
     static size_t estimateHDDMemoryConsumption(int dbSize, int maxSeqs);
 
-    void computeAlternativeAlignment(DBKeyType queryDbKey, Sequence &dbSeq,
+    struct AltAliBuffers {
+        std::vector<size_t> candIndices;
+        std::vector<unsigned char> maskedBuf;
+        std::vector<size_t> maskedOffsets;
+        std::vector<int> maskedLens;
+        std::vector<const unsigned char *> ptrs;
+        std::vector<s_align> fwd;
+    };
+
+    void loadTargetSequence(Sequence &dbSeq, DBKeyType dbKey, int thread_idx);
+
+    void runAlternativeAlignments(Sequence &dbSeq, std::vector<Matcher::result_t> &swResults, Matcher &matcher,
+                                  const s_align *fw, float covThr, double evalThr, int swMode, unsigned char xIndex);
+
+    void computeAlternativeAlignment(DBKeyType queryDbKey, Sequence &qSeq, Sequence &dbSeq,
                                      std::vector<Matcher::result_t> &vector, Matcher &matcher,
-                                     float covThr, float evalThr, int swMode, int thread_idx);
+                                     SwipeAligner *swipeAligner, bool &swipeQueryInit,
+                                     AltAliBuffers &altBuf,
+                                     int exactSMin, float covThr, double evalThr, int swMode, int thread_idx);
 };
 
 #endif
