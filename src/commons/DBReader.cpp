@@ -26,7 +26,7 @@ DBReader<T>::DBReader(const char* dataFileName_, const char* indexFileName_, int
 threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
         indexFileName(strdup(indexFileName_)), size(0), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0),
         totalDataSize(0), dataSize(0), lastKey(T()), closed(1), dbtype(Parameters::DBTYPE_GENERIC_DB),
-        compressedBuffers(NULL), compressedBufferSizes(NULL), index(NULL), id2local(NULL), local2id(NULL),
+        compressedBuffers(NULL), compressedBufferSizes(NULL), dstream(NULL), index(NULL), id2local(NULL), local2id(NULL),
         dataMapped(false), accessType(0), externalData(false), didMlock(false)
 {}
 
@@ -35,7 +35,7 @@ DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T
         int dbType, unsigned int maxSeqLen, int threads) :
         threads(threads), dataMode(USE_INDEX), dataFileName(NULL), indexFileName(NULL),
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
-        maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), index(index), sortedByOffset(true),
+        maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), dstream(NULL), index(index), sortedByOffset(true),
         id2local(NULL), local2id(NULL), dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false)
 {}
 
@@ -217,7 +217,9 @@ template <typename T> bool DBReader<T>::open(int accessType){
     if(compression == COMPRESSED || padded){
         compressedBufferSizes = new size_t[threads];
         compressedBuffers = new char*[threads];
-        dstream = new ZSTD_DStream*[threads];
+        if (compression == COMPRESSED) {
+            dstream = new ZSTD_DStream*[threads];
+        }
         for(int i = 0; i < threads; i++){
             // allocated buffer
             compressedBufferSizes[i] = std::max(maxSeqLen+2, 1024u);
@@ -227,10 +229,12 @@ template <typename T> bool DBReader<T>::open(int accessType){
                 Debug(Debug::ERROR) << "Cannot allocate compressedBuffer!\n";
                 EXIT(EXIT_FAILURE);
             }
-            dstream[i] = ZSTD_createDStream();
-            if (dstream==NULL) {
-                Debug(Debug::ERROR) << "ZSTD_createDStream() error \n";
-                EXIT(EXIT_FAILURE);
+            if (compression == COMPRESSED) {
+                dstream[i] = ZSTD_createDStream();
+                if (dstream[i]==NULL) {
+                    Debug(Debug::ERROR) << "ZSTD_createDStream() error \n";
+                    EXIT(EXIT_FAILURE);
+                }
             }
         }
     }
@@ -329,13 +333,18 @@ template <typename T> void DBReader<T>::close(){
 
     if(compressedBuffers){
         for(int i = 0; i < threads; i++){
-            ZSTD_freeDStream(dstream[i]);
+            if (dstream != NULL) {
+                ZSTD_freeDStream(dstream[i]);
+            }
             free(compressedBuffers[i]);
             decrementMemory(compressedBufferSizes[i]);
         }
         delete [] compressedBuffers;
         delete [] compressedBufferSizes;
         delete [] dstream;
+        dstream = NULL;
+        compressedBuffers = NULL;
+        compressedBufferSizes = NULL;
     }
 
     if(externalData == false) {
