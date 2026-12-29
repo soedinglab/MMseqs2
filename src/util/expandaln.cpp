@@ -24,7 +24,7 @@
 #include <omp.h>
 #endif
 
-void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequence &tSeq, SubstitutionMatrix &subMat, float *compositionBias, int gapOpen, int gapExtend) {
+void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequence &tSeq, SubstitutionMatrix &subMat, const float *compositionBias, int gapOpen, int gapExtend) {
     int maxScore = 0;
     int maxBtStart = 0;
     int maxBtEnd = -1;
@@ -53,7 +53,10 @@ void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequenc
             } else if (isQueryProf) {
                 score += qSeq.profile_for_alignment[tSeq.numSequence[tPos] * qSeq.L + qPos];
             } else {
-                score += subMat.subMatrix[qSeq.numSequence[qPos]][tSeq.numSequence[tPos]] + static_cast<short>((compositionBias[qPos] < 0.0) ? (compositionBias[qPos] - 0.5) : (compositionBias[qPos] + 0.5));
+                score += subMat.subMatrix[qSeq.numSequence[qPos]][tSeq.numSequence[tPos]];
+                if (compositionBias != NULL) {
+                    score += static_cast<short>((compositionBias[qPos] < 0.0f) ? (compositionBias[qPos] - 0.5f) : (compositionBias[qPos] + 0.5f));
+                }
             }
             identities += (qSeq.numSequence[qPos] == tSeq.numSequence[tPos]) ? 1 : 0;
         } else if (state == 'I') {
@@ -103,6 +106,48 @@ void rescoreResultByBacktrace(Matcher::result_t &result, Sequence &qSeq, Sequenc
     result.seqId = maxIdentities;
 }
 
+static int rescoreResultByRepresentative(
+    const Matcher::result_t &result, const std::vector<int> &bCols,
+    const Sequence &aSeq, const Sequence &bSeq,
+    const SubstitutionMatrix &subMat, const float *compositionBias,
+    int gapOpen, int gapExtend
+) {
+    const bool isQueryProf = Parameters::isEqualDbtype(aSeq.getSequenceType(), Parameters::DBTYPE_HMM_PROFILE);
+    const bool isBProf = Parameters::isEqualDbtype(bSeq.getSequenceType(), Parameters::DBTYPE_HMM_PROFILE);
+    const unsigned char *bNum = isBProf ? bSeq.numConsensusSequence : bSeq.numSequence;
+    const int qLen = aSeq.L;
+    int qPos = result.qStartPos;
+    int score = 0;
+    char lastState = '\0';
+    for (size_t i = 0; i < result.backtrace.size(); ++i) {
+        char state = result.backtrace[i];
+        if (state == 'M') {
+            int bp = bCols[i];
+            if (qPos >= 0 && qPos < qLen && bp >= 0 && bp < bSeq.L) {
+                unsigned char baa = bNum[bp];
+                if (isQueryProf) {
+                    if (baa < Sequence::PROFILE_AA_SIZE) {
+                        score += aSeq.profile_for_alignment[baa * qLen + qPos];
+                    }
+                } else if (baa < subMat.alphabetSize) {
+                    score += subMat.subMatrix[aSeq.numSequence[qPos]][baa];
+                    if (compositionBias != NULL) {
+                        score += static_cast<short>((compositionBias[qPos] < 0.0f) ? (compositionBias[qPos] - 0.5f) : (compositionBias[qPos] + 0.5f));
+                    }
+                }
+            }
+            qPos++;
+        } else if (state == 'I') {
+            score -= (lastState == 'I') ? gapExtend : gapOpen;
+            qPos++;
+        } else if (state == 'D') {
+            score -= (lastState == 'D') ? gapExtend : gapOpen;
+        }
+        lastState = state;
+    }
+    return std::max(0, score);
+}
+
 int expandaln(int argc, const char **argv, const Command& command, bool returnAlnRes) {
     Parameters &par = Parameters::getInstance();
     // default for expand2profile to filter MSA
@@ -117,9 +162,11 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     }
     std::sort(qid_vec.begin(), qid_vec.end());
 
+    const bool isRepRescore = (par.expansionMode == Parameters::EXPAND_RESCORE_REPRESENTATIVE);
+    const bool isLocalRescore = (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE);
     const bool filterBc = par.expandFilterClusters;
-    const bool needASeq = (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE);
-    const bool needCSeq = (returnAlnRes == false || filterBc || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE);
+    const bool needASeq = (returnAlnRes == false || isLocalRescore || isRepRescore);
+    const bool needCSeq = (returnAlnRes == false || filterBc || isLocalRescore);
 
     DBReader<DBKeyType> aReader(par.db1.c_str(), par.db1Index.c_str(), par.threads,
                                 needASeq ? (DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA) : DBReader<DBKeyType>::USE_INDEX);
@@ -132,17 +179,29 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     DBReader<DBKeyType> *resultAbReader = new DBReader<DBKeyType>(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
     resultAbReader->open(DBReader<DBKeyType>::LINEAR_ACCCESS);
 
+    const bool isIndexDb = Parameters::isEqualDbtype(FileUtil::parseDbType(par.db2.c_str()), Parameters::DBTYPE_INDEX_DB);
+
     DBReader<DBKeyType> *cReader = NULL;
     IndexReader *cReaderIdx = NULL;
+    DBReader<DBKeyType> *bRepReader = NULL;
+    IndexReader *bRepReaderIdx = NULL;
     DBReader<DBKeyType> *resultBcReader = NULL;
     IndexReader *resultBcReaderIdx = NULL;
-    if (Parameters::isEqualDbtype(FileUtil::parseDbType(par.db2.c_str()), Parameters::DBTYPE_INDEX_DB)) {
+    if (isIndexDb) {
         bool touch = (par.preloadMode != Parameters::PRELOAD_MODE_MMAP);
         cReaderIdx = new IndexReader(par.db2, needCSeq ? par.threads : 1,
                                      IndexReader::SRC_SEQUENCES,
                                      (needCSeq && touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
                                      needCSeq ? (DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA) : DBReader<DBKeyType>::USE_INDEX);
         cReader = cReaderIdx->sequenceReader;
+        if (isRepRescore) {
+            bRepReaderIdx = new IndexReader(par.db2, par.threads,
+                                            IndexReader::SEQUENCES,
+                                            (touch) ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                            DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA, "",
+                                            cReaderIdx->index);
+            bRepReader = bRepReaderIdx->sequenceReader;
+        }
         DBReader<DBKeyType> *sharedIndex = (par.db2 == par.db4) ? cReaderIdx->index : NULL;
         resultBcReaderIdx = new IndexReader(par.db4, par.threads,
                                             IndexReader::ALIGNMENTS,
@@ -151,10 +210,11 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                                             sharedIndex);
         resultBcReader = resultBcReaderIdx->sequenceReader;
     } else {
-        if (needCSeq) {
-            cReader = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+        if (needCSeq || isRepRescore) {
+            cReader = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads,
+                                              needCSeq ? (DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA) : DBReader<DBKeyType>::USE_INDEX);
             cReader->open(DBReader<DBKeyType>::NOSORT);
-            if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
+            if (needCSeq && par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
                 cReader->readMmapedDataInMemory();
             }
         }
@@ -166,6 +226,7 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         }
     }
     const int cSeqDbType = (cReader != NULL) ? cReader->getDbtype() : FileUtil::parseDbType(par.db2.c_str());
+    const int bRepDbType = (bRepReader != NULL) ? bRepReader->getDbtype() : cSeqDbType;
     if (Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_HMM_PROFILE) && Parameters::isEqualDbtype(cSeqDbType, Parameters::DBTYPE_HMM_PROFILE)) {
         Debug(Debug::ERROR) << "Profile-profile is currently not supported\n";
         return EXIT_FAILURE;
@@ -192,9 +253,12 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
     SubstitutionMatrix subMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, par.scoreBias);
 
     EvalueComputation *evaluer = NULL;
-    if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+    if (isLocalRescore || isRepRescore) {
         evaluer = new EvalueComputation(cReader->getAminoAcidDBSize(), &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
     }
+    const bool useCompBias = (isLocalRescore || isRepRescore)
+                             && par.compBiasCorrection == true
+                             && Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_AMINO_ACIDS);
     Debug::Progress progress(resultAbReader->getSize());
 #pragma omp parallel num_threads(localThreads)
     {
@@ -211,6 +275,10 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         Sequence *bSeq = NULL;
         if (filterBc) {
             bSeq = new Sequence(cMaxSeqLen, cSeqDbType, &subMat, 0, false, false);
+        }
+        Sequence* bRepSeq = NULL;
+        if (bRepReader != NULL) {
+            bRepSeq = new Sequence(bRepReader->getMaxSeqLen(), bRepDbType, &subMat, 0, false, false);
         }
 
         MultipleAlignment *aligner = NULL;
@@ -247,7 +315,7 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
 
         size_t compBufferSize = (aMaxSeqLen + 1) * sizeof(float);
         float *compositionBias = NULL;
-        if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+        if (useCompBias) {
             compositionBias = (float*)malloc(compBufferSize);
             memset(compositionBias, 0, compBufferSize);
         }
@@ -256,6 +324,10 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
 
         std::vector<Matcher::result_t> resultsBc;
         resultsBc.reserve(300);
+        std::vector<int> bCols;
+        if (isRepRescore) {
+            bCols.reserve(par.maxSeqLen + 1);
+        }
 
         Matcher::result_t resultAc;
         resultAc.backtrace.reserve(par.maxSeqLen + 1);
@@ -275,16 +347,13 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                 aSeq.mapSequence(aSeqId, queryKey, aReader.getData(aSeqId, thread_idx), aReader.getSeqLen(aSeqId));
             }
 
-            if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
-                if ((size_t)aSeq.L * sizeof(float) >= compBufferSize) {
-                    compBufferSize = (size_t)aSeq.L * 1.5 * sizeof(float);
+            if (useCompBias) {
+                if ((size_t)aSeq.L >= compBufferSize / sizeof(float)) {
+                    compBufferSize = (size_t)aSeq.L * 2 * sizeof(float);
                     compositionBias = (float*)realloc(compositionBias, compBufferSize);
                     memset(compositionBias, 0, compBufferSize);
                 }
-                if (par.compBiasCorrection == true
-                    && Parameters::isEqualDbtype(aSeqDbType, Parameters::DBTYPE_AMINO_ACIDS)) {
-                    SubstitutionMatrix::calcLocalAaBiasCorrection(&subMat, aSeq.numSequence, aSeq.L, compositionBias, par.compBiasCorrectionScale);
-                }
+                SubstitutionMatrix::calcLocalAaBiasCorrection(&subMat, aSeq.numSequence, aSeq.L, compositionBias, par.compBiasCorrectionScale);
             }
 
             char *data = resultAbReader->getData(i, thread_idx);
@@ -348,13 +417,21 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                     }
                     subSeqSet.clear();
                 }
+                bool hasBRep = false;
+                if (isRepRescore && bRepReader != NULL) {
+                    size_t bRepId = bRepReader->getId(bResKey);
+                    if (bRepId != DB_ENTRY_NOT_FOUND) {
+                        bRepSeq->mapSequence(bRepId, bResKey, bRepReader->getData(bRepId, thread_idx), bRepReader->getSeqLen(bRepId));
+                        hasBRep = true;
+                    }
+                }
                 for (size_t k = 0; k < resultsBc.size(); ++k) {
                     Matcher::result_t &resultBc = resultsBc[k];
                     if (resultBc.backtrace.size() == 0) {
                         Debug(Debug::ERROR) << "Alignment must contain a backtrace\n";
                         EXIT(EXIT_FAILURE);
                     }
-                    translator.translateResult(resultAb, resultBc, resultAc);
+                    translator.translateResult(resultAb, resultBc, resultAc, isRepRescore ? &bCols : NULL);
 
                     if (resultAc.backtrace.size() == 0) {
                         continue;
@@ -370,7 +447,7 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                     if (it != interval.end() && it->second->doesOverlap(resultAc.qStartPos, resultAc.qEndPos)) {
                         continue;
                     }
-                    if (returnAlnRes == false || par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+                    if (returnAlnRes == false || isLocalRescore) {
                         size_t cSeqId = cReader->getId(cSeqKey);
                         if (cSeqId == DB_ENTRY_NOT_FOUND) {
                             Debug(Debug::ERROR) << "Invalid target sequence key " << cSeqKey << ".\n";
@@ -378,9 +455,9 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                         }
                         cSeq.mapSequence(cSeqId, cSeqKey, cReader->getData(cSeqId, thread_idx), cReader->getSeqLen(cSeqId));
                     }
-                    if (par.expansionMode == Parameters::EXPAND_RESCORE_BACKTRACE) {
+                    if (isLocalRescore) {
                         rescoreResultByBacktrace(resultAc, aSeq, cSeq, subMat, compositionBias, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-                        if (resultAc.backtrace.empty() || resultAc.score < -6) {
+                        if (resultAc.backtrace.empty()) {
                             continue;
                         }
                         if (it != interval.end() && it->second->doesOverlap(resultAc.qStartPos, resultAc.qEndPos)) {
@@ -389,6 +466,15 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
                         resultAc.eval = evaluer->computeEvalue(resultAc.score, aSeq.L);
                         resultAc.score = static_cast<int>(evaluer->computeBitScore(resultAc.score) + 0.5);
                         resultAc.seqId = Util::computeSeqId(par.seqIdMode, resultAc.seqId, aSeq.L, cSeq.L, resultAc.backtrace.size());
+                    } else if (isRepRescore) {
+                        int rawScore = hasBRep
+                            ? rescoreResultByRepresentative(resultAc, bCols, aSeq, *bRepSeq, subMat, compositionBias,
+                                                            par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid())
+                            : static_cast<int>(evaluer->computeRawScoreFromBitScore(
+                                resultAb.score * std::min(1.0, static_cast<double>(resultAc.backtrace.size()) / std::max<size_t>(1, resultAb.backtrace.size()))));
+                        resultAc.eval = evaluer->computeEvalue(rawScore, aSeq.L);
+                        resultAc.score = static_cast<int>(evaluer->computeBitScore(rawScore) + 0.5);
+                        resultAc.seqId = resultAb.seqId * resultBc.seqId + (1.0f - resultAb.seqId) * (1.0f - resultBc.seqId) * 0.055f;
                     } else {
                         resultAc.eval = resultAb.eval;
                         resultAc.score = resultAb.score;
@@ -478,11 +564,17 @@ int expandaln(int argc, const char **argv, const Command& command, bool returnAl
         if (bSeq != NULL) {
             delete bSeq;
         }
+        if (bRepSeq != NULL) {
+            delete bRepSeq;
+        }
     }
 
     writer.close(returnAlnRes == false);
     if (evaluer != NULL) {
         delete evaluer;
+    }
+    if (bRepReaderIdx != NULL) {
+        delete bRepReaderIdx;
     }
     if (resultBcReaderIdx == NULL) {
         resultBcReader->close();

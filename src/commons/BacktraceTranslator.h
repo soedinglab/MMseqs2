@@ -23,9 +23,14 @@ public:
     }
 
     /* translateResult takes pairwise alignments AB (resultAB) and BC (resultBC)
-     * to infer a transitive local alignment AC (resultAC) synchronized on B. */
-    void translateResult(const Matcher::result_t& resultAB, const Matcher::result_t& resultBC, Matcher::result_t& resultAC) {
+     * to infer a transitive local alignment AC (resultAC) synchronized on B.
+     * If bCols != NULL, records the B residue index for each column of resultAC (-1 for gaps/collapsed ID/DI). */
+    void translateResult(const Matcher::result_t& resultAB, const Matcher::result_t& resultBC, Matcher::result_t& resultAC,
+                         std::vector<int> *bCols = NULL) {
         resultAC.backtrace.clear();
+        if (bCols != NULL) {
+            bCols->clear();
+        }
         resultAC.dbKey = resultBC.dbKey;
         resultAC.score = resultBC.score;
         resultAC.seqId = resultBC.seqId;
@@ -53,6 +58,7 @@ public:
         int offsetBbc = 0;
         const int backtraceABSize = static_cast<int>(resultAB.backtrace.size());
         const int backtraceBCSize = static_cast<int>(resultBC.backtrace.size());
+        int bCur = std::max(startBab, startBbc);
 
         // Align starting positions on B and skip any pre-overlap insertions into A or C.
         if (startBab < startBbc) {
@@ -114,14 +120,27 @@ public:
                     } else if (pendingD > pairedM) {
                         resultAC.backtrace.append(pendingD - pairedM, 'D');
                     }
+                    if (bCols != NULL) {
+                        bCols->insert(bCols->end(), std::max(pendingI, pendingD), -1);
+                    }
                     qAlnLength += pendingI;
                     dbAlnLength += pendingD;
                 }
                 pendingI = 0;
                 pendingD = 0;
                 resultAC.backtrace.push_back('M');
+                if (bCols != NULL) {
+                    bCols->push_back(bCur);
+                }
                 qAlnLength++;
                 dbAlnLength++;
+            }
+            if (bCols != NULL) {
+                char cab = resultAB.backtrace[offsetBab];
+                char cbc = resultBC.backtrace[offsetBbc];
+                if ((t.incAB && (cab == 'M' || cab == 'D')) || (t.incBC && (cbc == 'M' || cbc == 'I'))) {
+                    bCur++;
+                }
             }
             offsetBab += t.incAB;
             offsetBbc += t.incBC;
