@@ -10,12 +10,30 @@
 # pragma GCC system_header
 # include "ips4o.hpp"
 # undef is_trivially_default_constructible
-# ifdef OPENMP
-#  define SORT_PARALLEL ips4o::parallel::sort
-# else
-#  define SORT_PARALLEL ips4o::sort
-# endif
 # define SORT_SERIAL std::sort
+namespace mmseqs {
+template <class It, class Comp>
+inline void sortParallel(It begin, It end, Comp comp) {
+    const std::ptrdiff_t n = std::distance(begin, end);
+    if (n <= 2048) {
+        std::sort(begin, end, comp);
+        return;
+    }
+# ifdef OPENMP
+    const int threads = static_cast<int>(std::min<std::ptrdiff_t>(ips4o::DefaultThreadPool::maxNumThreads(), n / 16384));
+    if (threads >= 2) {
+        ips4o::parallel::sort(begin, end, comp, threads);
+        return;
+    }
+# endif
+    ips4o::sort(begin, end, comp);
+}
+template <class It>
+inline void sortParallel(It begin, It end) {
+    sortParallel(begin, end, std::less<>());
+}
+}
+# define SORT_PARALLEL mmseqs::sortParallel
 #else
 # define SORT_PARALLEL std::sort
 # define SORT_SERIAL std::sort
