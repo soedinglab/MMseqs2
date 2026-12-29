@@ -1003,6 +1003,31 @@ static inline bool simdi32_eq_all(const simd_int a, const simd_int b) {
 #endif
 }
 
+// Count lanes equal to 0xFF (-1) in a byte-comparison mask (every byte must be 0x00 or 0xFF).
+// Avoids expensive NEON movemask emulation on ARM64 (both 128-bit and forced-AVX2 256-bit modes).
+static inline int simdi8_mask_popcount(const simd_int mask) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+#if defined(AVX2)
+    const simde__m256i_private p = simde__m256i_to_private(mask);
+    return -static_cast<int>(vaddvq_s8(vaddq_s8(p.m128i_private[0].neon_i8, p.m128i_private[1].neon_i8)));
+#else
+    const simde__m128i_private p = simde__m128i_to_private(mask);
+    return static_cast<int>(vaddvq_u8(vshrq_n_u8(p.neon_u8, 7)));
+#endif
+#else
+    return simd_popcount(static_cast<movemask_max_t>(simdi8_movemask(mask)));
+#endif
+}
+
+// Count equal byte lanes between a and b, staying in k-registers on AVX-512.
+static inline int simdi8_eq_popcount(const simd_int a, const simd_int b) {
+#if defined(AVX512)
+    return simd_popcount(static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(a, b)));
+#else
+    return simdi8_mask_popcount(simdi8_eq(a, b));
+#endif
+}
+
 // 4-way 128-bit open-addressed duplicate detector for 31-bit entries (bit 31 must be 0).
 // Slot encoding: 0 = empty, key = seen once, (key | 0x80000000u) = emitted.
 // Returns 1 iff `entry` should be emitted (2nd occurrence of a non-zero low-16b diag, or 1st diag == 0).

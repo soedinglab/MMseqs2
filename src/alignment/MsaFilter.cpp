@@ -82,11 +82,81 @@ size_t MsaFilter::filter(MultipleAlignment::MSAResult &msa, std::vector<Matcher:
     return filteredSize;
 }
 
+static inline bool isPairTooSimilar(const simd_int *XK, int firstK, int lastK, int nresK,
+                                    const simd_int *XJ, int firstJ, int lastJ, float diffMinFrac,
+                                    const simd_int NAAx16) {
+    const int first_kj = (firstK > firstJ) ? firstK : firstJ;
+    const int last_kj = (lastK < lastJ) ? lastK : lastJ;
+    int cov_kj = last_kj - first_kj + 1;
+    if (cov_kj <= 0) {
+        return false;
+    }
+    const int minLen = (nresK < cov_kj) ? nresK : cov_kj;
+    const int diff_suff = int(diffMinFrac * minLen + 0.999);  // nres[j]>nres[k] anyway because of sorting
+    if (diff_suff <= 0) {
+        return false;
+    }
+    int pairDiff = 0;
+    constexpr int SIMD_BYTES = VECSIZE_INT * 4;
+    const int first_kj_simd = first_kj / SIMD_BYTES;
+    const int last_kj_simd = last_kj / SIMD_BYTES + 1;
+    // coverage correction for simd
+    // because we do not always hit the right start with simd.
+    // This works because all sequence vector are initialized with GAPs so the sequnces is surrounded by GAPs
+    cov_kj += (first_kj - first_kj_simd * SIMD_BYTES) + (last_kj_simd * SIMD_BYTES - (last_kj + 1));
+
+    for (int s = first_kj_simd; s < last_kj_simd; ++s) {
+        // None SIMD function
+        // enough different residues to accept? => break
+        // if (X[k][i] >= NAA || X[j][i] >= NAA)
+        //    cov_kj--;
+        // else if (X[k][i] != X[j][i] && ++diff >= diff_suff)
+        //    break; // accept (k,j)
+        const simd_int vxK = XK[s];
+        const simd_int vxJ = XJ[s];
+#if defined(AVX512)
+        const __mmask64 noAa = _mm512_cmpgt_epi8_mask(vxK, NAAx16) | _mm512_cmpgt_epi8_mask(vxJ, NAAx16);
+        cov_kj -= simd_popcount(static_cast<uint64_t>(noAa));
+        pairDiff += SIMD_BYTES - simd_popcount(static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(vxK, vxJ) | noAa));
+#else
+        const simd_int NO_AA_K = simdi8_gt(vxK, NAAx16);  // pos without amino acid in seq k
+        const simd_int NO_AA_J = simdi8_gt(vxJ, NAAx16);  // pos without amino acid in seq j
+
+        // Compute mask indicating positions with GAP, ANY or ENDGAP in seq k or j
+        const simd_int NO_AA = simdi_or(NO_AA_K, NO_AA_J);
+        cov_kj -= simdi8_mask_popcount(NO_AA);  // subtract positions that should not contribute to coverage
+
+        // Count positions where k and j have different amino acids, which is equal to SIMD_BYTES minus the
+        // number of positions for which either j and k are equal or which contain ANY, GAP, or ENDGAP
+        pairDiff += SIMD_BYTES - simdi8_mask_popcount(simdi_or(simdi8_eq(vxK, vxJ), NO_AA));
+#endif
+        if (pairDiff >= diff_suff) {
+            return false;
+        }
+    }
+    return (float(pairDiff) <= diffMinFrac * cov_kj && cov_kj > 0);
+}
+
 size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, const std::vector<int> & qid_vec,
                          const float qsc, const int max_seqid, int Ndiff, int filterMinEnable, const char **X_in, const bool shuffleMsa) {
 
     increaseSetSize(N_in_total);
     memset(keep, 0, N_in_total*sizeof(char));
+    if (qid_vec.size() > 1) {
+        qSeqId.resize(N_in_total);
+        const char *query = X_in[0];
+        for (int k = 1; k < N_in_total; k++) {
+            int nr = 0;
+            int nid = 0;
+            const char *seqk = X_in[k];
+            for (int i = 0; i < L; ++i) {
+                const bool isAa = (seqk[i] < MultipleAlignment::NAA);
+                nr += isAa;
+                nid += (isAa && seqk[i] == query[i]);
+            }
+            qSeqId[k] = (nr > 0) ? static_cast<int>(100.0f * (static_cast<float>(nid) / static_cast<float>(nr))) : INT_MIN;
+        }
+    }
     int N_keep_total = 0;
     for (size_t qid_idx = 0; qid_idx < qid_vec.size(); qid_idx++) {
         int n = 0;
@@ -114,17 +184,11 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
             // add query
             X[0] = X_in[0];
             keep_local[0] = &keep[0];
-            const char * query = X_in[0];
             N_in_bucket++;
+            const int qidLo = qid_vec[qid_idx];
+            const int qidHi = qid_vec[qid_idx + 1];
             for (int k = 1; k < N_in_total; k++) {
-                int nr = 0;
-                int nid = 0;
-                for (int i = 0; i < L; ++i) {
-                    nr += (X_in[k][i] < MultipleAlignment::NAA);
-                    nid += (X_in[k][i] == query[i] && X_in[k][i] < MultipleAlignment::NAA);
-                }
-                int seqid = static_cast<int>(100.0f * (static_cast<float>(nid) / static_cast<float>(nr)));
-                if (seqid > qid_vec[qid_idx] && seqid <= qid_vec[qid_idx + 1]) {
+                if (qSeqId[k] > qidLo && qSeqId[k] <= qidHi) {
                     X[N_in_bucket] = X_in[k];
                     keep_local[N_in_bucket] = &keep[k];
                     N_in_bucket++;
@@ -158,13 +222,9 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
         float diff_min_frac;  // minimum fraction of differing positions between sequence j and k needed to accept sequence k
         float qdiff_max_frac = 0.9999 - 0.01 * qid;  // maximum allowable number of residues different from query sequence
         int diff = 0;  // number of differing positions between sequences j and k (counted so far)
-        int diff_suff;  // number of differing positions between sequences j and k that would be sufficient
         int qdiff_max;  // maximum number of residues required to be different from query
-        int cov_kj;  // upper limit of number of positions where both sequence k and j have a residue
-        int first_kj;             // first non-gap position in sequence j AND k
-        int last_kj;              // last  non-gap position in sequence j AND k
-        int kk, jj;               // indices for sequence from 1 to N_in
-        int k, j;                 // kk=ksort[k], jj=ksort[j]
+        int kk;                   // index for sequence from 1 to N_in
+        int k, j;                 // k=ksort[kk]
         int i;                    // counts residues
         int kfirst = 0;           // index of first real sequence
 
@@ -242,8 +302,17 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
             Nmax[i] = 0;
             idmaxwin[i] = -1;
         }
-        for (k = 0; k < N_in; ++k)
-            seqid_prev[k] = -1;
+        for (k = 0; k < N_in; ++k) {
+            seqid_prev[k] = INT_MIN;
+        }
+        rejector.assign(N_in, -1);
+        acceptedPrev.clear();
+        for (kk = 0; kk < N_in; ++kk) {
+            if (inkk[kk]) {
+                const int ak = ksort[kk];
+                acceptedPrev.emplace_back(kk, ak, first[ak], last[ak], X[ak]);
+            }
+        }
         if (Ndiff <= 0 || Ndiff >= N_in) {
             seqid1 = max_seqid;
             Ndiff = N_in;
@@ -355,6 +424,8 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
             continue;
         }
 
+        const simd_int NAAx16 = simdi8_set(MultipleAlignment::NAA - 1);
+
         // Successively increment idmax[i] at positons where N[i]<Ndiff
         seqid = seqid1;
         while (seqid <= max_seqid) {
@@ -378,24 +449,19 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
                 }
             }
 
-//        printf("seqid=%3i  diffNmax_prev= %-4i   diffNmax= %-4i   n=%-5i  N_in-N_ss=%-5i\n",seqid,diffNmax_prev,diffNmax,n,N_in);
             if (stop) {
                 break;
             }
 
-//       // DEBUG
-//       printf("idmax    ");
-//       for (i=1; i<=L; ++i) printf("%2i ",idmax[i]);
-//       printf("\n");
-//       printf("idmaxwin ");
-//       for (i=1; i<=L; ++i) printf("%2i ",idmaxwin[i]);
-//       printf("\n");
-//       printf("N[i]     ");
-//       for (i=1; i<=L; ++i) printf("%2i ",N[i]);
-//       printf("\n");
+            acceptedCur.clear();
+            size_t prevEnd = 0;
+            const size_t prevSize = acceptedPrev.size();
 
             // Loop over all candidate sequences kk (-> k)
             for (kk = 0; kk < N_in; ++kk) {
+                while (prevEnd < prevSize && acceptedPrev[prevEnd].kk < kk) {
+                    prevEnd++;
+                }
                 if (inkk[kk])
                     continue;   // seq k already accepted
                 k = ksort[kk];
@@ -403,6 +469,7 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
                     continue;  // seq k is not regular aa sequence or already suppressed by coverage or qid criterion
                 if (*keep_local[k] == 2) {
                     inkk[kk] = 2;
+                    acceptedCur.emplace_back(kk, k, first[k], last[k], X[k]);
                     continue;
                 }  // accept all marked sequences (no n++, since this has been done already)
 
@@ -410,110 +477,66 @@ size_t MsaFilter::filter(const int N_in_total, const int L, const int coverage, 
                 if (seqid >= 100) {
                     in[k] = inkk[kk] = 1;
                     n++;
+                    acceptedCur.emplace_back(kk, k, first[k], last[k], X[k]);
                     continue;
                 }
 
-                float seqidk = seqid1;
+                int seqidk = seqid1;
                 for (i = first[k]; i <= last[k]; ++i)
                     if (idmaxwin[i] > seqidk)
                         seqidk = idmaxwin[i];
-                if (seqid == seqid_prev[k])
-                    continue;  // sequence has already been rejected at this seqid threshold => reject this time
-                seqid_prev[k] = seqid;
+                if (seqidk <= seqid_prev[k])
+                    continue;  // sequence has already been rejected at this seqidk threshold => reject this time
+                seqid_prev[k] = seqidk;
                 diff_min_frac = 0.9999 - 0.01 *
                                          seqidk;  // min fraction of differing positions between sequence j and k needed to accept sequence k
-                // Loop over already accepted sequences
-                for (jj = 0; jj < kk; ++jj) {
-                    if (!inkk[jj])
-                        continue;
-                    j = ksort[jj];
-//                for (int i = first[k]; i <= last[k]; ++i) {
-//                    printf("%02d", (int)X[k][i]);
-//                }
-//                std::cout << std::endl;
-//                for (int i = first[j]; i <= last[j]; ++i) {
-//                    printf("%02d", (int)X[j][i]);
-//                }
-//                std::cout << std::endl;
 
-                    first_kj = std::max(first[k], first[j]);
-                    last_kj = std::min(last[k], last[j]);
-                    cov_kj = last_kj - first_kj + 1;
-                    diff_suff = int(diff_min_frac * std::min(nres[k], cov_kj) +
-                                    0.999);  // nres[j]>nres[k] anyway because of sorting
-                    diff = 0;
-                    const simd_int *XK = (simd_int *) X[k];
-                    const simd_int *XJ = (simd_int *) X[j];
-                    const int first_kj_simd = first_kj / (VECSIZE_INT * 4);
-                    const int last_kj_simd = last_kj / (VECSIZE_INT * 4) + 1;
-                    // coverage correction for simd
-                    // because we do not always hit the right start with simd.
-                    // This works because all sequence vector are initialized with GAPs so the sequnces is surrounded by GAPs
-                    const int first_diff_simd_scalar = std::abs(
-                            first_kj_simd * (VECSIZE_INT * 4) - first_kj);
-                    const int last_diff_simd_scalar = std::abs(
-                            last_kj_simd * (VECSIZE_INT * 4) - (last_kj + 1));
-
-                    cov_kj += (first_diff_simd_scalar + last_diff_simd_scalar);
-
-                    // _mm_set1_epi8 pseudo-instruction is slow!
-                    const simd_int NAAx16 = simdi8_set(MultipleAlignment::NAA - 1);
-                    for (int i = first_kj_simd; i < last_kj_simd && diff < diff_suff; ++i) {
-                        // None SIMD function
-                        // enough different residues to accept? => break
-                        // if (X[k][i] >= NAA || X[j][i] >= NAA)
-                        //    cov_kj--;
-                        // else if (X[k][i] != X[j][i] && ++diff >= diff_suff)
-                        //    break; // accept (k,j)
-
-                        const simd_int NO_AA_K = simdi8_gt(XK[i], NAAx16);  // pos without amino acid in seq k
-                        const simd_int NO_AA_J = simdi8_gt(XJ[i], NAAx16);  // pos without amino acid in seq j
-
-                        // Compute 16 bits indicating positions with GAP, ANY or ENDGAP in seq k or j
-                        // int _mm_movemask_epi8(__m128i a) creates 16-bit mask from most significant bits of
-                        // the 16 signed or unsigned 8-bit integers in a and zero-extends the upper bits.
-                        movemask_max_t res = simdi8_movemask(simdi_or(NO_AA_K, NO_AA_J));
-        //              for (int u = 0; u < 32; ++u) {
-        //                        printf("%02d:%02d ", (int) ((char*)&XK[i])[u], (int) ((char*)&XK[i])[u]);
-        //                    }
-        //                    std::cout << std::endl;
-                        cov_kj -= simd_popcount(res);  // subtract positions that should not contribute to coverage
-
-                        // Compute 16 bit mask that indicates positions where k and j have identical residues
-                        movemask_max_t c = simdi8_movemask(simdi8_eq(XK[i], XJ[i]));
-
-                        // Count positions where  k and j have different amino acids, which is equal to 16 minus the
-                        //  number of positions for which either j and k are equal or which contain ANY, GAP, or ENDGAP
-                        diff += (VECSIZE_INT * 4) - simd_popcount(c | res);
-                    }
-//            // DEBUG
-//            printf("%20.20s with %20.20s:  diff=%i  diff_min_frac*cov_kj=%f  diff_suff=%i  nres=%i  cov_kj=%i\n",sname[k],sname[j],diff,diff_min_frac*cov_kj,diff_suff,nres[k],cov_kj);
-//            printf("%s\n%s\n\n",seq[k],seq[j]);
-                    if (diff < diff_suff && float(diff) <= diff_min_frac * cov_kj && cov_kj > 0)
-                        break;  //dissimilarity < acceptace threshold? Reject!
-
+                const simd_int *XK = (const simd_int *) X[k];
+                bool rejected = false;
+                const int prevRej = rejector[k];
+                if (prevRej >= 0 && isPairTooSimilar(XK, first[k], last[k], nres[k],
+                                                     (const simd_int *) X[prevRej], first[prevRej], last[prevRej], diff_min_frac, NAAx16)) {
+                    rejected = true;
                 }
-                if (jj >= kk)  // did loop reach end? => accept k. Otherwise reject k (the shorter of the two)
+                if (!rejected) {
+                    for (size_t a = 0; a < prevEnd; ++a) {
+                        const AcceptedEntry &ae = acceptedPrev[a];
+                        if (ae.k != prevRej && isPairTooSimilar(XK, first[k], last[k], nres[k], (const simd_int *) ae.x, ae.first, ae.last, diff_min_frac, NAAx16)) {
+                            rejector[k] = ae.k;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                if (!rejected) {
+                    for (size_t a = 0; a < acceptedCur.size(); ++a) {
+                        const AcceptedEntry &ae = acceptedCur[a];
+                        if (isPairTooSimilar(XK, first[k], last[k], nres[k], (const simd_int *) ae.x, ae.first, ae.last, diff_min_frac, NAAx16)) {
+                            rejector[k] = ae.k;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!rejected)  // accept k
                 {
                     in[k] = inkk[kk] = 1;
                     n++;
+                    acceptedCur.emplace_back(kk, k, first[k], last[k], X[k]);
                     for (i = first[k]; i <= last[k]; ++i)
                         N[i]++;  // update number of sequences at position i
-//            printf("%i %20.20s accepted\n",k,sname[k]);
                 }
-//        else
-//          {
-//            printf("%20.20s rejected: too similar with seq %20.20s  diff=%i  diff_min_frac*cov_kj=%f  diff_suff=%i  nres=%i  cov_kj=%i\n","blub","blub",diff,diff_min_frac*cov_kj,diff_suff,nres[k],cov_kj);
-//            printf("%s\n%s\n\n",msaSequence[k],msaSequence[j]);
-//          }
-
             }  // End Loop over all candidate sequences kk
 
-//       // DEBUG
-//       printf("\n");
-//       printf("seqid_prev[k]= \n");
-//       for (k=0; k<N_in; ++k) printf("%2i ",seqid_prev[k]);
-//       printf("\n");
+            if (!acceptedCur.empty()) {
+                acceptedTmp.resize(acceptedPrev.size() + acceptedCur.size());
+                std::merge(acceptedPrev.begin(), acceptedPrev.end(),
+                           acceptedCur.begin(), acceptedCur.end(),
+                           acceptedTmp.begin(),
+                           AcceptedEntry::compareByKk);
+                acceptedPrev.swap(acceptedTmp);
+            }
 
             // Increment seqid
             seqid_step = std::max(

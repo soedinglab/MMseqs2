@@ -89,6 +89,24 @@ private:
     // needed for qid bucket logic
     const char **X;
     char **keep_local;
+    struct AcceptedEntry {
+        int kk;
+        int k;
+        int first;
+        int last;
+        const char *x;
+        AcceptedEntry() = default;
+        AcceptedEntry(int kk, int k, int first, int last, const char *x)
+            : kk(kk), k(k), first(first), last(last), x(x) {}
+        static bool compareByKk(const AcceptedEntry &a, const AcceptedEntry &b) {
+            return a.kk < b.kk;
+        }
+    };
+    std::vector<int> qSeqId;
+    std::vector<int> rejector;
+    std::vector<AcceptedEntry> acceptedPrev;
+    std::vector<AcceptedEntry> acceptedCur;
+    std::vector<AcceptedEntry> acceptedTmp;
 };
 
 
