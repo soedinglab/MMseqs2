@@ -308,18 +308,18 @@ Parameters::Parameters():
         // unpackdb
         PARAM_UNPACK_SUFFIX(PARAM_UNPACK_SUFFIX_ID, "--unpack-suffix", "Unpack suffix", "File suffix for unpacked files.\nAdd .gz suffix to write compressed files.", typeid(std::string), (void *) &unpackSuffix, "^.*$"),
         PARAM_UNPACK_NAME_MODE(PARAM_UNPACK_NAME_MODE_ID, "--unpack-name-mode", "Unpack name mode", "Name unpacked files by 0: DB key, 1: accession (through .lookup)", typeid(int), (void *) &unpackNameMode, "^[0-1]{1}$"),
-        // EM: em & em-abundance (lambda..tol, ref-group, target-groups, mate-pair: em only; taxonomy and drop: em-abundance only)
+        // EM: em & em-abundance (--target-groups and --unit-file: both)
         PARAM_RECLASSIFY_LAMBDA(PARAM_RECLASSIFY_LAMBDA_ID, "--lambda", "Bit score scale", "A hit scoring d bits below the best hit of its read is weighted exp(-lambda*d). 0.69 (ln 2) reads bit scores as log2 odds; use larger values (1-3) to tell close relatives apart", typeid(double), (void *) &reclassifyLambda, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
         PARAM_RECLASSIFY_PRIOR_MASS(PARAM_RECLASSIFY_PRIOR_MASS_ID, "--prior-mass", "Uniform prior mass", "Uniform Dirichlet pseudo-count added to every target in the abundance update, as a fraction phi of the read mass (0 disables the prior, giving plain EM)", typeid(double), (void *) &reclassifyPriorMass, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
         PARAM_RECLASSIFY_MAX_ITER(PARAM_RECLASSIFY_MAX_ITER_ID, "--max-iter", "EM max iterations", "Maximum number of SQUAREM iterations for reclassification", typeid(int), (void *) &reclassifyMaxIterations, "^[1-9]{1}[0-9]*$"),
         PARAM_RECLASSIFY_TOL(PARAM_RECLASSIFY_TOL_ID, "--tol", "EM tolerance", "Convergence tolerance for reclassification", typeid(double), (void *) &reclassifyTolerance, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|([0-9]*(\\.[0-9]+)?)$"),
         PARAM_RECLASSIFY_TAXONOMY(PARAM_RECLASSIFY_TAXONOMY_ID, "--taxonomy", "Abundance taxonomy output", "0: write the per-target abundance table to abundanceFile; taxonomy files are not required. 1: write a Kraken-style report to abundanceFile and a Bracken-style table to abundanceFile.bracken instead of the per-target table; requires targetDB_mapping and targetDB_taxonomy (you need to run 'mmseqs createtaxdb targetDB tmp' before you run it)", typeid(int), (void *) &reclassifyTaxonomy, "^[0-1]{1}$"),
-        PARAM_ABUNDANCE_LCA_THRESHOLD(PARAM_ABUNDANCE_LCA_THRESHOLD_ID, "--lca-threshold", "LCA cumulative posterior", "Only with --taxonomy 1. Per read, walk its hits best-posterior-first until their normalised posteriors sum to this much, then assign the read to the LCA of that set instead of to its single best hit. 1.0 always takes the LCA of every hit (range 0.0-1.0)", typeid(double), (void *) &abundanceLcaThreshold, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
-        PARAM_EM_REF_GROUP(PARAM_EM_REF_GROUP_ID, "--ref-group", "Group targets by genome", "0: one abundance per target. 1: one abundance per group (--target-groups); em-abundance reports one row per group", typeid(int), (void *) &emRefGroup, "^[0-1]{1}$"),
-        PARAM_EM_TARGET_GROUPS(PARAM_EM_TARGET_GROUPS_ID, "--target-groups", "Target groups", "With --ref-group 1, how targets are grouped. 'source': one group per createdb input file; FASTA directory or list of FASTA paths: one group per file; 'field:SEP:N': first N SEP-separated fields of the target name (e.g. field:|:1); 'taxid': taxon in targetDB_mapping; otherwise a TSV target -> group. Ungrouped targets stay alone", typeid(std::string), (void *) &emTargetGroups, "^.*$"),
+        PARAM_ABUNDANCE_LCA_POSTERIOR(PARAM_ABUNDANCE_LCA_POSTERIOR_ID, "--lca-posterior", "LCA posterior share", "Only with --taxonomy 1. The posteriors of the hits of a read are added up along the taxonomy, and the read goes to the lowest taxon that holds at least this share of them (range 0.0-1.0). 1.0: the LCA of all its hits. 0: no read is moved to an ancestor, every taxon gets the read mass of its targets", typeid(double), (void *) &abundanceLcaPosterior, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
+        PARAM_EM_TARGET_GROUPS(PARAM_EM_TARGET_GROUPS_ID, "--target-groups", "Target groups", "Groups the targets, e.g. by genome: a group has one abundance and em-abundance reports one row per group. Empty: no groups, one abundance per target. 'source': one group per createdb input file; FASTA directory or list of FASTA paths: one group per file; 'field:SEP:N': first N SEP-separated fields of the target name (e.g. field:|:1, or field:::1 for names like eco:b0002); 'taxid': taxon in targetDB_mapping; otherwise a TSV target -> group. Ungrouped targets stay alone. Give em and em-abundance the same value", typeid(std::string), (void *) &emTargetGroups, "^.*$"),
         PARAM_EM_MATE_PAIR(PARAM_EM_MATE_PAIR_ID, "--mate-pair", "Paired-end reads", "1: reads whose .lookup names are equal after removing a trailing /1 or /2 are the two mates of one fragment and are assigned jointly (createdb R1.fq R2.fq queryDB, or interleaved reads); 0: every read on its own", typeid(int), (void *) &emMatePair, "^[0-1]{1}$"),
-        PARAM_EM_FILTER_TOP_RATIO(PARAM_EM_FILTER_TOP_RATIO_ID, "--filter-top-ratio", "Min. top ratio", "After the EM, remove targets (groups) whose top-ranked fragments / posterior mass is below this, then refit. 0: off", typeid(double), (void *) &emFilterTopRatio, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
-        PARAM_EM_FILTER_BREADTH_RATIO(PARAM_EM_FILTER_BREADTH_RATIO_ID, "--filter-breadth-ratio", "Min. breadth ratio", "After the EM, remove targets (groups) whose covered breadth / breadth expected at random is below this, then refit. 0: off", typeid(double), (void *) &emFilterBreadthRatio, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
+        PARAM_EM_FILTER_BREADTH_RATIO(PARAM_EM_FILTER_BREADTH_RATIO_ID, "--filter-breadth-ratio", "Min. breadth ratio", "After the EM, remove targets (groups) whose covered breadth / breadth expected at random is below this and refit the EM without them, until none is below it. Reads whose top target (group) was removed are left unassigned. 0: off", typeid(double), (void *) &emFilterBreadthRatio, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
+        PARAM_EM_UNIT_FILE(PARAM_EM_UNIT_FILE_ID, "--unit-file", "Unit file", "Optional TSV of target intervals grouped into units (e.g. the genes of each gene cluster): target name (as in the target DB .lookup), start, end (1-based, inclusive, on that target), unit name; lines starting with # are skipped. Each line is one member of its unit. After the EM every unit is scored: mean over all its members of the mean identity of the reads whose top hit lies on the member (0 without a read). The score is compared with decoy units of as many members drawn at random from all units, which gives a q-value per unit (--unit-fdr). Units with so few members that a random unit is too often hit completely are not tested and keep their reads; this size is taken from the data. Give em-abundance the same file: it lists the units that are left and their abundance", typeid(std::string), (void *) &emUnitFile, "^.*$"),
+        PARAM_EM_UNIT_FDR(PARAM_EM_UNIT_FDR_ID, "--unit-fdr", "Unit false discovery rate", "With --unit-file: units with a q-value above this fail and are removed. Reads whose top hit lies on a failed unit are left unassigned; the other reads lose their hits on failed units and on units without a top hit, and share their posterior among the hits left. 0: off, nothing is removed and the scores are only reported", typeid(double), (void *) &emUnitFdr, "^0(\\.[0-9]+)?$|^1(\\.0+)?$"),
         // for modules that should handle -h themselves
         PARAM_HELP(PARAM_HELP_ID, "-h", "Help", "Help", typeid(bool), (void *) &help, "", MMseqsParameter::COMMAND_HIDDEN),
         PARAM_HELP_LONG(PARAM_HELP_LONG_ID, "--help", "Help", "Help", typeid(bool), (void *) &help, "", MMseqsParameter::COMMAND_HIDDEN)
@@ -348,11 +348,11 @@ Parameters::Parameters():
     threadsandcompression.push_back(&PARAM_V);
 
     // em
-    reclassify.push_back(&PARAM_EM_REF_GROUP);
     reclassify.push_back(&PARAM_EM_TARGET_GROUPS);
     reclassify.push_back(&PARAM_EM_MATE_PAIR);
-    reclassify.push_back(&PARAM_EM_FILTER_TOP_RATIO);
     reclassify.push_back(&PARAM_EM_FILTER_BREADTH_RATIO);
+    reclassify.push_back(&PARAM_EM_UNIT_FILE);
+    reclassify.push_back(&PARAM_EM_UNIT_FDR);
     reclassify.push_back(&PARAM_RECLASSIFY_LAMBDA);
     reclassify.push_back(&PARAM_RECLASSIFY_PRIOR_MASS);
     reclassify.push_back(&PARAM_RECLASSIFY_MAX_ITER);
@@ -365,9 +365,9 @@ Parameters::Parameters():
     // abundance reads the posterior already computed by reclassify; it does not run EM, so the
     // EM parameters (--lambda/--prior-mass/--max-iter/--tol) are intentionally not registered here.
     abundance.push_back(&PARAM_RECLASSIFY_TAXONOMY);
-    abundance.push_back(&PARAM_ABUNDANCE_LCA_THRESHOLD);
-    abundance.push_back(&PARAM_EM_REF_GROUP);
+    abundance.push_back(&PARAM_ABUNDANCE_LCA_POSTERIOR);
     abundance.push_back(&PARAM_EM_TARGET_GROUPS);
+    abundance.push_back(&PARAM_EM_UNIT_FILE);
     abundance.push_back(&PARAM_THREADS);
     abundance.push_back(&PARAM_COMPRESSED);
     abundance.push_back(&PARAM_V);
@@ -2681,14 +2681,14 @@ void Parameters::setDefaults() {
     reclassifyTolerance = 1e-5;
 
     reclassifyTaxonomy = 0;
-    abundanceLcaThreshold = 0.7;
+    abundanceLcaPosterior = 0.9;
 
-    // em --ref-group / --target-groups / --mate-pair / group filter
-    emRefGroup = 0;
-    emTargetGroups = "source";
+    // em --target-groups / --mate-pair / group filter / units
+    emTargetGroups = "";
     emMatePair = 0;
-    emFilterTopRatio = 0.5;
-    emFilterBreadthRatio = 0.5;
+    emFilterBreadthRatio = 0.0;
+    emUnitFile = "";
+    emUnitFdr = 0.05;
 
     lcaRanks = "";
     showTaxLineage = 0;

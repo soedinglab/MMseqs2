@@ -5,13 +5,18 @@
 #include "Util.h"
 #include "Matcher.h"
 #include "FastSort.h"
+#include "FileUtil.h"
 #include "Timer.h"
 #include "EMTargetGroups.h"
+#include "EMUnits.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <limits>
+#include <map>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +25,9 @@
 #endif
 
 namespace {
+
+using EMUnits::UnitInterval;
+using EMUnits::Units;
 
 const double LOG_COMPATIBILITY_MIN = -60.0;
 const double LOG_FRAGMENT_MIN = -120.0;
@@ -86,76 +94,102 @@ struct Model {
 };
 
 // ------------------------------------------------------------------------------------------- loading
+// The DB is read in blocks of about LOAD_BLOCK_BYTES (in file order, LINEAR_ACCCESS): a block's records are counted and
+// then parsed while its pages are still in the page cache, so the DB is read from disk once even when it is larger
+// than the free memory (counting the whole DB first and parsing it afterwards read it twice).
+const size_t LOAD_BLOCK_BYTES = static_cast<size_t>(1) << 30;
+
 void loadHits(DBReader<unsigned int> &reader, Model &m, int threads) {
     const int nThreads = usableThreads(threads);
     std::vector<size_t> entryIds;
+    size_t totalBytes = 0;
     for (size_t i = 0; i < reader.getSize(); ++i) {
         if (reader.getEntryLen(i) > 1) {
             entryIds.push_back(i);
+            totalBytes += reader.getEntryLen(i);
         }
     }
-    std::vector<size_t> records(entryIds.size(), 0);
-#pragma omp parallel for schedule(dynamic, 64) num_threads(nThreads)
-    for (size_t q = 0; q < entryIds.size(); ++q) {
-        unsigned int thread_idx = 0;
-#ifdef OPENMP
-        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
-#endif
-        records[q] = countRecords(reader.getData(entryIds[q], thread_idx));
-    }
-    m.queryKey.resize(entryIds.size());
-    m.queryOffset.assign(entryIds.size() + 1, 0);
-    for (size_t q = 0; q < entryIds.size(); ++q) {
+    const size_t E = entryIds.size();
+    m.queryKey.resize(E);
+    m.queryOffset.assign(E + 1, 0);
+    for (size_t q = 0; q < E; ++q) {
         m.queryKey[q] = reader.getDbKey(entryIds[q]);
-        m.queryOffset[q + 1] = m.queryOffset[q] + records[q];
     }
-    const size_t hitCount = m.queryOffset.back();
-    m.hitScore.resize(hitCount);
-    m.hitGroup.resize(hitCount);
-    m.hitResult.resize(hitCount);
-    m.hitPhi.resize(hitCount);
-    m.hitPhiQG.resize(hitCount);
     std::vector<char> sawBt(nThreads, 0), sawOrf(nThreads, 0);
-#pragma omp parallel num_threads(nThreads)
-    {
-        unsigned int thread_idx = 0;
+    size_t doneBytes = 0;
+    for (size_t b = 0; b < E;) {
+        size_t e = b, blockBytes = 0;
+        while (e < E && (e == b || blockBytes < LOAD_BLOCK_BYTES)) {
+            blockBytes += reader.getEntryLen(entryIds[e]);
+            ++e;
+        }
+#pragma omp parallel for schedule(dynamic, 64) num_threads(nThreads)
+        for (size_t q = b; q < e; ++q) {
+            unsigned int thread_idx = 0;
 #ifdef OPENMP
-        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
-        const char *entry[255];
+            m.queryOffset[q + 1] = countRecords(reader.getData(entryIds[q], thread_idx));
+        }
+        for (size_t q = b; q < e; ++q) {
+            m.queryOffset[q + 1] += m.queryOffset[q];
+        }
+        const size_t hits = m.queryOffset[e];
+        doneBytes += blockBytes;
+        if (hits > m.hitResult.capacity()) {    // extrapolate the hit count from the bytes read (+10%), so that the
+            const double perByte = static_cast<double>(hits) / static_cast<double>(std::max<size_t>(1, doneBytes));
+            const size_t want = std::max(hits, static_cast<size_t>(1.1 * perByte * static_cast<double>(totalBytes)));
+            m.hitResult.reserve(want);          // arrays are rarely reallocated (a reallocation briefly needs twice
+            m.hitScore.reserve(want);           // their memory)
+        }
+        m.hitResult.resize(hits);
+        m.hitScore.resize(hits);
+#pragma omp parallel num_threads(nThreads)
+        {
+            unsigned int thread_idx = 0;
+#ifdef OPENMP
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+            const char *entry[255];
 #pragma omp for schedule(dynamic, 64)
-        for (size_t q = 0; q < entryIds.size(); ++q) {
-            char *data = reader.getData(entryIds[q], thread_idx);
-            size_t h = m.queryOffset[q];
-            while (*data != '\0') {
-                const size_t columns = Util::getWordsOfLine(data, entry, 255);
-                if (columns < Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
-                    Debug(Debug::ERROR) << "Invalid alignment result record in query " << m.queryKey[q] << ".\n";
-                    EXIT(EXIT_FAILURE);
+            for (size_t q = b; q < e; ++q) {
+                char *data = reader.getData(entryIds[q], thread_idx);
+                size_t h = m.queryOffset[q];
+                while (*data != '\0') {
+                    const size_t columns = Util::getWordsOfLine(data, entry, 255);
+                    if (columns < Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
+                        Debug(Debug::ERROR) << "Invalid alignment result record in query " << m.queryKey[q] << ".\n";
+                        EXIT(EXIT_FAILURE);
+                    }
+                    if (columns == Matcher::ALN_RES_WITH_BT_COL_CNT || columns == Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT) {
+                        sawBt[thread_idx] = 1;
+                    }
+                    if (columns == Matcher::ALN_RES_WITH_ORF_POS_WITHOUT_BT_COL_CNT || columns == Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT) {
+                        sawOrf[thread_idx] = 1;
+                    }
+                    Matcher::result_t r = Matcher::parseAlignmentRecord(data, true);
+                    m.hitScore[h] = r.score;
+                    m.hitResult[h] = std::move(r);
+                    ++h;
+                    data = Util::skipLine(data);
                 }
-                if (columns == Matcher::ALN_RES_WITH_BT_COL_CNT || columns == Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT) {
-                    sawBt[thread_idx] = 1;
-                }
-                if (columns == Matcher::ALN_RES_WITH_ORF_POS_WITHOUT_BT_COL_CNT || columns == Matcher::ALN_RES_WITH_ORF_AND_BT_COL_CNT) {
-                    sawOrf[thread_idx] = 1;
-                }
-                Matcher::result_t r = Matcher::parseAlignmentRecord(data, true);
-                m.hitScore[h] = r.score;
-                m.hitResult[h] = std::move(r);
-                ++h;
-                data = Util::skipLine(data);
             }
         }
+        b = e;
     }
+    const size_t hitCount = m.queryOffset.back();
+    m.hitGroup.resize(hitCount);
+    m.hitPhi.resize(hitCount);
+    m.hitPhiQG.resize(hitCount);
     for (int t = 0; t < nThreads; ++t) {
         m.hasBacktrace = m.hasBacktrace || sawBt[t];
         m.hasOrfPosition = m.hasOrfPosition || sawOrf[t];
     }
 }
 
-// hit -> group.  Genomes (genomeOfKey, --ref-group 1) come first with their summed length over the whole target DB;
+// hit -> group.  Genomes (genomeOfKey, --target-groups) come first with their summed length over the whole target DB;
 // every other hit target is a group of its own, numbered after them, with its own length.  Targets without a hit
-// get no group, so a large target DB costs nothing without --ref-group.
+// get no group, so a large target DB costs nothing without --target-groups.
 void assignGroups(Model &m, const std::vector<unsigned int> &genomeOfKey, const std::vector<double> &genomeLength,
                   int threads) {
     const size_t H = m.hitResult.size();
@@ -234,6 +268,16 @@ void buildFragments(Model &m, const std::string &queryDb, bool matePair) {
 }
 
 // phi_qp, phi_qg and the fragment x group compatibilities
+struct ReadGroup {
+    unsigned int group;
+    double logPhi;
+    bool operator<(const ReadGroup &o) const { return group < o.group; }
+};
+struct UnitGroup {
+    unsigned int group;
+    double phi;
+};
+
 void buildCompatibilities(Model &m, double lambda, int threads) {
     const size_t Q = m.queryKey.size();
 #pragma omp parallel for schedule(dynamic, 256) num_threads(usableThreads(threads))
@@ -259,12 +303,13 @@ void buildCompatibilities(Model &m, double lambda, int threads) {
     }
 
     const size_t U = m.units();
-    std::vector<std::vector<std::pair<unsigned int, double> > > perUnit(U);
+    std::vector<std::vector<UnitGroup> > perUnit(U);
     size_t keptLenient = 0, withCommon = 0;
 #pragma omp parallel num_threads(usableThreads(threads))
     {
-        std::vector<std::pair<unsigned int, double> > logPhi;   // (group, log phi_qg) over the unit's reads
-        std::vector<std::pair<unsigned int, std::pair<double, unsigned int> > > merged;
+        std::vector<ReadGroup> logPhi;     // (group, log phi_qg) over the unit's reads
+        struct Merged { unsigned int group; double logPhi; unsigned int mates; };
+        std::vector<Merged> merged;
 #pragma omp for schedule(dynamic, 256) reduction(+:keptLenient, withCommon)
         for (size_t u = 0; u < U; ++u) {
             logPhi.clear();
@@ -285,23 +330,25 @@ void buildCompatibilities(Model &m, double lambda, int threads) {
                         }
                     }
                     if (first) {
-                        logPhi.emplace_back(m.hitGroup[h], std::log(m.hitPhiQG[h]));
+                        ReadGroup rg = { m.hitGroup[h], std::log(m.hitPhiQG[h]) };
+                        logPhi.push_back(rg);
                     }
                 }
             }
-            std::sort(logPhi.begin(), logPhi.end());
+            std::stable_sort(logPhi.begin(), logPhi.end());
             merged.clear();
             for (size_t i = 0; i < logPhi.size(); ++i) {
-                if (!merged.empty() && merged.back().first == logPhi[i].first) {
-                    merged.back().second.first += logPhi[i].second;
-                    merged.back().second.second += 1;
+                if (!merged.empty() && merged.back().group == logPhi[i].group) {
+                    merged.back().logPhi += logPhi[i].logPhi;
+                    merged.back().mates += 1;
                 } else {
-                    merged.emplace_back(logPhi[i].first, std::make_pair(logPhi[i].second, 1u));
+                    Merged mg = { logPhi[i].group, logPhi[i].logPhi, 1u };
+                    merged.push_back(mg);
                 }
             }
             bool anyFull = false;
             for (size_t i = 0; i < merged.size(); ++i) {
-                anyFull = anyFull || merged[i].second.second == matesHit;
+                anyFull = anyFull || merged[i].mates == matesHit;
             }
             if (anyFull && matesHit > 1) {
                 ++withCommon;
@@ -310,16 +357,17 @@ void buildCompatibilities(Model &m, double lambda, int threads) {
             }
             double mx = -std::numeric_limits<double>::infinity();
             for (size_t i = 0; i < merged.size(); ++i) {
-                if (!anyFull || merged[i].second.second == matesHit) {
-                    mx = std::max(mx, merged[i].second.first);
+                if (!anyFull || merged[i].mates == matesHit) {
+                    mx = std::max(mx, merged[i].logPhi);
                 }
             }
-            std::vector<std::pair<unsigned int, double> > &out = perUnit[u];
+            std::vector<UnitGroup> &out = perUnit[u];
             for (size_t i = 0; i < merged.size(); ++i) {
-                if (anyFull && merged[i].second.second != matesHit) {
+                if (anyFull && merged[i].mates != matesHit) {
                     continue;
                 }
-                out.emplace_back(merged[i].first, std::exp(std::max(LOG_FRAGMENT_MIN, merged[i].second.first - mx)));
+                UnitGroup ug = { merged[i].group, std::exp(std::max(LOG_FRAGMENT_MIN, merged[i].logPhi - mx)) };
+                out.push_back(ug);
             }
         }
     }
@@ -331,9 +379,10 @@ void buildCompatibilities(Model &m, double lambda, int threads) {
     m.ugPhi.resize(m.ugOffset.back());
     for (size_t u = 0; u < U; ++u) {
         for (size_t i = 0; i < perUnit[u].size(); ++i) {
-            m.ugGroup[m.ugOffset[u] + i] = perUnit[u][i].first;
-            m.ugPhi[m.ugOffset[u] + i] = perUnit[u][i].second;
+            m.ugGroup[m.ugOffset[u] + i] = perUnit[u][i].group;
+            m.ugPhi[m.ugOffset[u] + i] = perUnit[u][i].phi;
         }
+        std::vector<UnitGroup>().swap(perUnit[u]);
     }
     Debug(Debug::INFO) << U << " fragments, " << m.ugOffset.back() << " fragment x group candidates";
     if (withCommon + keptLenient > 0) {
@@ -348,6 +397,8 @@ struct EmState {
     std::vector<double> theta;
     std::vector<double> gamma;        // per fragment x group candidate
     std::vector<char> active;         // per group: has a candidate
+    std::vector<char> dropped;        // per fragment: left unassigned by the group filter; empty: none
+    bool isDropped(size_t u) const { return !dropped.empty() && dropped[u]; }
 };
 
 // one EM map x -> M(x); also fills gamma
@@ -369,6 +420,10 @@ std::vector<double> emMap(const Model &m, EmState &s, const std::vector<double> 
         std::vector<double> &acc = partial[t];
 #pragma omp for schedule(static)
         for (size_t u = 0; u < U; ++u) {
+            if (s.isDropped(u)) {
+                std::fill(s.gamma.begin() + m.ugOffset[u], s.gamma.begin() + m.ugOffset[u + 1], 0.0);
+                continue;
+            }
             double den = 0.0;
             for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
                 const double w = m.ugPhi[i] * dens[m.ugGroup[i]];
@@ -405,21 +460,38 @@ std::vector<double> emMap(const Model &m, EmState &s, const std::vector<double> 
 double logLikelihood(const Model &m, const EmState &s, const std::vector<double> &x, const std::vector<double> &invLen,
                      int threads) {
     const size_t U = m.units();
-    double ll = 0.0;
-    size_t n = 0;
-#pragma omp parallel for schedule(static) reduction(+:ll, n) num_threads(usableThreads(threads))
-    for (size_t u = 0; u < U; ++u) {
-        double mix = 0.0;
-        for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
-            const unsigned int g = m.ugGroup[i];
-            if (s.active[g]) {
-                mix += m.ugPhi[i] * x[g] * invLen[g];
+    const int nThreads = usableThreads(threads);
+    std::vector<double> partial(nThreads, 0.0);        // per-thread sums over static chunks: the same on every run
+    std::vector<size_t> count(nThreads, 0);
+#pragma omp parallel num_threads(nThreads)
+    {
+        int t = 0;
+#ifdef OPENMP
+        t = omp_get_thread_num();
+#endif
+#pragma omp for schedule(static)
+        for (size_t u = 0; u < U; ++u) {
+            if (s.isDropped(u)) {
+                continue;
+            }
+            double mix = 0.0;
+            for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
+                const unsigned int g = m.ugGroup[i];
+                if (s.active[g]) {
+                    mix += m.ugPhi[i] * x[g] * invLen[g];
+                }
+            }
+            if (mix > 0.0) {
+                partial[t] += std::log(mix);
+                ++count[t];
             }
         }
-        if (mix > 0.0) {
-            ll += std::log(mix);
-            ++n;
-        }
+    }
+    double ll = 0.0;
+    size_t n = 0;
+    for (int t = 0; t < nThreads; ++t) {
+        ll += partial[t];
+        n += count[t];
     }
     return n > 0 ? ll / static_cast<double>(n) : 0.0;
 }
@@ -448,7 +520,11 @@ void runEm(const Model &m, EmState &s, const std::vector<double> &invLen, double
     for (size_t g = 0; g < G; ++g) {
         activeGroups += s.active[g] ? 1 : 0;
     }
-    const double priorTerm = activeGroups > 0 ? std::max(0.0, priorMass) * static_cast<double>(U) / static_cast<double>(activeGroups) : 0.0;
+    size_t kept = U;
+    for (size_t u = 0; u < s.dropped.size(); ++u) {
+        kept -= s.dropped[u] ? 1 : 0;
+    }
+    const double priorTerm = activeGroups > 0 ? std::max(0.0, priorMass) * static_cast<double>(kept) / static_cast<double>(activeGroups) : 0.0;
 
     std::vector<double> x0(G, 0.0);
     double startSum = 0.0;
@@ -459,6 +535,9 @@ void runEm(const Model &m, EmState &s, const std::vector<double> &invLen, double
         }
     }
     for (size_t u = 0; startSum <= 0.0 && u < U; ++u) {
+        if (s.isDropped(u)) {
+            continue;
+        }
         double den = 0.0;
         for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
             den += s.active[m.ugGroup[i]] ? m.ugPhi[i] : 0.0;
@@ -521,7 +600,7 @@ void runEm(const Model &m, EmState &s, const std::vector<double> &invLen, double
     s.theta = x0;
     // posteriors at the final theta (the M-step output is not needed)
     emMap(m, s, s.theta, invLen, priorTerm, threads);
-    Debug(Debug::INFO) << "EM over " << U << " fragments and " << activeGroups << " groups: "
+    Debug(Debug::INFO) << "EM over " << kept << " fragments and " << activeGroups << " groups: "
                        << (converged ? "converged after " : "stopped at the iteration limit, ") << iter << " SQUAREM iterations.\n";
 }
 
@@ -537,36 +616,35 @@ double fragmentGroupPosterior(const Model &m, const EmState &s, unsigned int q, 
 }
 
 // ------------------------------------------------------------------------------------------- group filter
-// --filter-top-ratio / --filter-breadth-ratio, as Metabuli's em species filter.  After the EM every active group g is
-// judged on
-//   top ratio     = fragments g tops (highest phi_ug theta_g / L_g among the active groups of the fragment; ties to the
-//                   smaller group) / read mass of g (sum of its fragment posteriors gamma_ug)
+// --filter-breadth-ratio, as in Metabuli's em species filter.  After the EM every active group g is judged on
 //   breadth ratio = breadth / expected breadth.  g (length L, summed over its targets laid end to end) is cut into
 //                   B = min(L, 65535) bins.  Hit h of read q on g covers the bins of its target interval and is there
 //                   with probability w_h = gamma_ug phi_qh / phi_qg (the read's posterior on that hit):
 //                     breadth  = sum_bins [1 - prod_{hits covering the bin} (1 - w_h)] / B
 //                     expected = 1 - prod_hits (1 - w_h c_h / B)        (c_h bins covered by h, placed at random)
 //                   about 1 for hits spread over g whatever their number, low for hits piled on a few regions.
-// The groups failing a rule leave the EM, which is refitted from the current theta, until no group is removed.
+// The groups failing it leave the EM, and so do the fragments they topped (highest phi_ug theta_g / L_g among the active
+// groups of the fragment; ties to the smaller group): these stay unassigned and are not moved to another group.  The EM is
+// refitted from the current theta on what is left, until no group is removed.
 const double NO_BREADTH = -1.0;
 const uint64_t MAX_BREADTH_BINS = 65535;
 
 struct GroupStats {
     std::vector<double> mass;
-    std::vector<double> top;
     std::vector<double> ratio;     // NO_BREADTH: not evaluated
+    std::vector<unsigned int> topOf;   // per fragment: its top group (NONE: no active candidate)
 };
 
 GroupStats groupStats(const Model &m, const EmState &s, const std::vector<double> &invLen,
-                      const std::vector<uint64_t> &keyOffset, bool needBreadth, int threads) {
+                      const std::vector<uint64_t> &keyOffset, int threads) {
     const size_t U = m.units(), Q = m.queryKey.size(), G = m.groupCount();
     const int nThreads = usableThreads(threads);
     GroupStats st;
     st.mass.assign(G, 0.0);
-    st.top.assign(G, 0.0);
     st.ratio.assign(G, NO_BREADTH);
+    st.topOf.assign(U, NONE);
     {
-        std::vector<std::vector<double> > pm(nThreads, std::vector<double>(G, 0.0)), pt(nThreads, std::vector<double>(G, 0.0));
+        std::vector<std::vector<double> > pm(nThreads, std::vector<double>(G, 0.0));
 #pragma omp parallel num_threads(nThreads)
         {
             int t = 0;
@@ -575,6 +653,9 @@ GroupStats groupStats(const Model &m, const EmState &s, const std::vector<double
 #endif
 #pragma omp for schedule(static)
             for (size_t u = 0; u < U; ++u) {
+                if (s.isDropped(u)) {
+                    continue;
+                }
                 size_t best = SIZE_MAX;
                 double bestW = 0.0;
                 for (size_t i = m.ugOffset[u]; i < m.ugOffset[u + 1]; ++i) {
@@ -590,19 +671,15 @@ GroupStats groupStats(const Model &m, const EmState &s, const std::vector<double
                     }
                 }
                 if (best != SIZE_MAX) {
-                    pt[t][m.ugGroup[best]] += 1.0;
+                    st.topOf[u] = m.ugGroup[best];
                 }
             }
         }
         for (int t = 0; t < nThreads; ++t) {
             for (size_t g = 0; g < G; ++g) {
                 st.mass[g] += pm[t][g];
-                st.top[g] += pt[t][g];
             }
         }
-    }
-    if (!needBreadth) {
-        return st;
     }
     std::vector<uint64_t> bins(G, 0), binOffset(G + 1, 0);
     for (size_t g = 0; g < G; ++g) {
@@ -679,41 +756,319 @@ GroupStats groupStats(const Model &m, const EmState &s, const std::vector<double
 // removes the failing groups and refits until none fails; returns the number removed
 size_t filterGroups(const Model &m, EmState &s, const std::vector<double> &invLen, const std::vector<uint64_t> &keyOffset,
                     const Parameters &par) {
-    const size_t G = m.groupCount();
-    size_t removedTotal = 0;
-    Debug(Debug::INFO) << "Group filter: top reads / read mass >= " << par.emFilterTopRatio
-                       << ", breadth / expected breadth >= " << par.emFilterBreadthRatio << ", refitting after each round.\n";
+    const size_t G = m.groupCount(), U = m.units();
+    size_t removedTotal = 0, droppedTotal = 0;
+    Debug(Debug::INFO) << "Group filter: breadth / expected breadth >= " << par.emFilterBreadthRatio << ", refitting after each round; "
+                       << "fragments topped by a removed group stay unassigned.\n";
+    s.dropped.assign(U, 0);
     for (int round = 1;; ++round) {
-        const GroupStats st = groupStats(m, s, invLen, keyOffset, par.emFilterBreadthRatio > 0.0, par.threads);
-        size_t removed = 0, byTop = 0, byBreadth = 0, left = 0;
+        const GroupStats st = groupStats(m, s, invLen, keyOffset, par.threads);
+        size_t removed = 0, left = 0;
         double massRemoved = 0.0;
         for (size_t g = 0; g < G; ++g) {
             if (!s.active[g]) {
                 continue;
             }
-            const double topRatio = st.mass[g] > 0.0 ? st.top[g] / st.mass[g] : 0.0;
-            const bool failTop = par.emFilterTopRatio > 0.0 && topRatio < par.emFilterTopRatio;
-            const bool failBreadth = par.emFilterBreadthRatio > 0.0 && st.ratio[g] != NO_BREADTH && st.ratio[g] < par.emFilterBreadthRatio;
-            if (failTop || failBreadth) {
+            if (st.ratio[g] != NO_BREADTH && st.ratio[g] < par.emFilterBreadthRatio) {
                 s.active[g] = 0;
                 ++removed;
-                byTop += failTop;
-                byBreadth += failBreadth;
                 massRemoved += st.mass[g];
             } else {
                 ++left;
             }
         }
         removedTotal += removed;
-        Debug(Debug::INFO) << "  round " << round << ": " << removed << " groups removed (top ratio " << byTop
-                           << ", breadth ratio " << byBreadth << "; read mass " << massRemoved << "), " << left << " left.\n";
+        size_t droppedNow = 0;
+        if (removed > 0) {
+            for (size_t u = 0; u < U; ++u) {
+                if (st.topOf[u] != NONE && !s.active[st.topOf[u]]) {
+                    s.dropped[u] = 1;
+                    ++droppedNow;
+                }
+            }
+            droppedTotal += droppedNow;
+        }
+        Debug(Debug::INFO) << "  round " << round << ": " << removed << " groups removed (read mass " << massRemoved << "), " << left << " left; "
+                           << droppedNow << " fragments left unassigned.\n";
         if (removed == 0) {
             break;
         }
         const std::vector<double> theta = s.theta;
         runEm(m, s, invLen, par.reclassifyPriorMass, par.reclassifyMaxIterations, par.reclassifyTolerance, par.threads, &theta);
     }
+    Debug(Debug::INFO) << "Group filter left " << droppedTotal << " fragments unassigned.\n";
     return removedTotal;
+}
+
+// ------------------------------------------------------------------------------------------- unit scores
+// With --unit-file.  A unit is a set of members (the lines of --unit-file, e.g. the genes of a gene cluster).  Every read
+// counts for the members its top hit (highest posterior) lies on, by the midpoint of the hit:
+//   member score a_j = mean identity (seqId) of its reads, 0 without a read
+//   unit score   S_r = mean of a_j over ALL members of r in the target DB
+// so a unit scores high when its members are hit throughout and by similar sequences, and low when the reads pile on a
+// few conserved members.  The null "the hit members of r have nothing to do with each other" is a decoy unit: as many
+// members as r, drawn at random from the members of all units.  With D(c) = decoys of score >= c per decoy set and
+// T(c) = units with reads of score >= c, the q-value of a unit is min_{c <= S_r} D(c) / T(c).
+// --unit-fdr a > 0 (default 0.05): the units with q > a fail, and they are removed together with the units on which no read
+// has its top hit:
+//   a read whose top hit lies on a failed unit is written unassigned.  It is not moved to another unit: a refit without the
+//     failed units sends such reads to the next similar unit, and the zero members it leaves behind lower the decoys, i.e.
+//     loosen the cut round after round
+//   every other read loses its hits on removed units and shares its posterior among the hits left, in the same proportions.
+//     Its top hit stays the same
+// A hit that also lies on a unit that is left stays, and so do the hits outside all units.
+// Units with too few members are not tested: they get a score but no q-value, always keep their reads, and neither they
+// nor their members enter D and T.  A decoy of one or two members reaches the highest scores as soon as it draws hit
+// members, so many tiny units (e.g. small pathways) would fail the large ones as well.  Which sizes are left out follows
+// from the data, see untestableSize().
+const size_t DECOY_SETS = 200;            // Monte Carlo size of D(c), not a model parameter
+const size_t NO_HIT = std::numeric_limits<size_t>::max();
+
+// SplitMix64: the same decoys on every machine and for any number of threads
+uint64_t nextRandom(uint64_t &state) {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+struct UnitScore {
+    size_t members = 0, membersHit = 0;
+    size_t reads = 0;            // reads on its members (a read on two overlapping members counts once per member)
+    double idSum = 0.0;          // sum of their identities
+    double score = 0.0;
+    double q = 1.0;
+    bool tested = true;          // false: too few members, see untestableSize()
+    bool fails(double fdr) const { return membersHit > 0 && tested && fdr > 0.0 && q > fdr; }
+    bool removed(double fdr) const { return fdr > 0.0 && (membersHit == 0 || fails(fdr)); }
+};
+
+// order of a read's hits in the output: posterior, score, then the usual hit order
+bool betterHit(const Model &m, const std::vector<double> &hitPost, size_t a, size_t b) {
+    if (hitPost[a] != hitPost[b]) {
+        return hitPost[a] > hitPost[b];
+    }
+    if (m.hitScore[a] != m.hitScore[b]) {
+        return m.hitScore[a] > m.hitScore[b];
+    }
+    return Matcher::compareHits(m.hitResult[a], m.hitResult[b]);
+}
+
+std::vector<size_t> topHits(const Model &m, const std::vector<double> &hitPost, int threads) {
+    const size_t Q = m.queryKey.size();
+    std::vector<size_t> top(Q, NO_HIT);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(usableThreads(threads))
+    for (size_t q = 0; q < Q; ++q) {
+        for (size_t h = m.queryOffset[q]; h < m.queryOffset[q + 1]; ++h) {
+            if (hitPost[h] > 0.0 && (top[q] == NO_HIT || betterHit(m, hitPost, h, top[q]))) {
+                top[q] = h;
+            }
+        }
+    }
+    return top;
+}
+
+// fills everything of us but q and tested, and the score of every member
+void scoreUnits(const Model &m, const Units &ui, const std::vector<size_t> &top, std::vector<UnitScore> &us, std::vector<double> &member) {
+    const size_t M = ui.unitOfMember.size(), R = ui.names.size();
+    std::vector<double> idSum(M, 0.0);
+    std::vector<size_t> reads(M, 0);
+    for (size_t q = 0; q < top.size(); ++q) {      // serial: the sums do not depend on the number of threads
+        if (top[q] != NO_HIT) {
+            const Matcher::result_t &r = m.hitResult[top[q]];
+            forUnitIntervals(ui, r, [&](const UnitInterval &iv) {
+                idSum[iv.member] += r.seqId;
+                ++reads[iv.member];
+            });
+        }
+    }
+    us.assign(R, UnitScore());
+    member.assign(M, 0.0);
+    for (size_t j = 0; j < M; ++j) {
+        UnitScore &x = us[ui.unitOfMember[j]];
+        ++x.members;
+        if (reads[j] > 0) {
+            member[j] = idSum[j] / static_cast<double>(reads[j]);
+            ++x.membersHit;
+            x.reads += reads[j];
+            x.idSum += idSum[j];
+            x.score += member[j];
+        }
+    }
+    for (size_t r = 0; r < R; ++r) {
+        if (us[r].membersHit > 0) {
+            us[r].score /= static_cast<double>(us[r].members);
+        }
+    }
+}
+
+// q-values of the units of more than skipSize members; returns how many of them have q <= fdr
+size_t testUnits(const Units &ui, std::vector<double> member, std::vector<UnitScore> &us, size_t skipSize, double fdr, int threads) {
+    const size_t M = member.size(), R = us.size();
+    std::vector<uint32_t> hit;                     // tested units with reads, by increasing score
+    for (size_t r = 0; r < R; ++r) {
+        us[r].q = 1.0;
+        us[r].tested = us[r].members > skipSize;
+        if (us[r].membersHit > 0 && us[r].tested) {
+            hit.push_back(static_cast<uint32_t>(r));
+        }
+    }
+    size_t P = 0;                                  // members of the tested units: the decoys are drawn from member[0, P)
+    for (size_t j = 0; j < M; ++j) {
+        if (us[ui.unitOfMember[j]].tested) {
+            member[P++] = member[j];
+        }
+    }
+    std::sort(hit.begin(), hit.end(), [&](uint32_t a, uint32_t b) {
+        return us[a].score != us[b].score ? us[a].score < us[b].score : a < b;
+    });
+    if (hit.empty()) {
+        return 0;
+    }
+    std::vector<double> cuts(hit.size());
+    for (size_t i = 0; i < hit.size(); ++i) {
+        cuts[i] = us[hit[i]].score;
+    }
+    // decoys: only the number of them between two unit scores is needed
+    const int nThreads = usableThreads(threads);
+    std::vector<std::vector<size_t> > below(nThreads, std::vector<size_t>(cuts.size() + 1, 0));
+#pragma omp parallel num_threads(nThreads)
+    {
+        int t = 0;
+#ifdef OPENMP
+        t = omp_get_thread_num();
+#endif
+#pragma omp for schedule(dynamic, 64)
+        for (size_t r = 0; r < R; ++r) {
+            uint64_t state = static_cast<uint64_t>(r) * 0xD1B54A32D192ED03ULL + 1;
+            for (size_t d = 0; us[r].members > 0 && us[r].tested && d < DECOY_SETS; ++d) {
+                double x = 0.0;
+                for (size_t j = 0; j < us[r].members; ++j) {
+                    x += member[nextRandom(state) % P];
+                }
+                x /= static_cast<double>(us[r].members);
+                ++below[t][std::upper_bound(cuts.begin(), cuts.end(), x) - cuts.begin()];   // cuts <= x
+            }
+        }
+    }
+    double decoys = 0.0;                           // of score >= cuts[i], per decoy set
+    std::vector<double> ratio(cuts.size());        // D / T
+    for (size_t i = cuts.size(); i-- > 0;) {
+        for (int t = 0; t < nThreads; ++t) {
+            decoys += static_cast<double>(below[t][i + 1]) / static_cast<double>(DECOY_SETS);
+        }
+        const size_t first = std::lower_bound(cuts.begin(), cuts.end(), cuts[i]) - cuts.begin();       // ties
+        ratio[i] = decoys / static_cast<double>(cuts.size() - first);
+    }
+    double q = 1.0;
+    size_t passed = 0;
+    for (size_t i = 0; i < cuts.size();) {         // ties share the value of their lowest index (all their decoys)
+        q = std::min(q, ratio[i]);
+        size_t j = i;
+        for (; j < cuts.size() && cuts[j] == cuts[i]; ++j) {
+            us[hit[j]].q = q;
+            passed += q <= fdr;
+        }
+        i = j;
+    }
+    return passed;
+}
+
+// The size up to which a unit cannot be told from chance; leaves us tested with it.
+// Let p be the share of the members of the tested units that have a read.  All n members of a random unit are hit with
+// probability p^n, so a unit of n members cannot do better than that, however well it is hit.  Its size is testable when
+//   p^n <= fdr * (units that pass) / (tested units)
+// (Tarone 1990, Gilbert 2005: hypotheses that cannot become significant are left out).  When the smallest tested size
+// meets this, the random units that are hit completely are at most a share fdr of the units that pass, so the small units
+// cannot fail the large ones.  The number that passes depends on the size, so the sizes are tried in increasing order.
+// When no size meets it (e.g. nothing passes because no unit is in the sample), the units with p^n <= fdr are tested.
+size_t untestableSize(const Units &ui, const std::vector<double> &member, std::vector<UnitScore> &us, double fdr, int threads) {
+    struct Size { size_t units = 0, unitsHit = 0, membersHit = 0; };
+    std::map<size_t, Size> sizes;                  // the units by their number of members
+    Size rest;                                     // sum over the current size and all larger ones
+    size_t restMembers = 0;
+    for (size_t r = 0; r < us.size(); ++r) {
+        if (us[r].members > 0) {
+            Size &x = sizes[us[r].members];
+            ++x.units;
+            x.unitsHit += us[r].membersHit > 0;
+            x.membersHit += us[r].membersHit;
+            ++rest.units;
+            rest.unitsHit += us[r].membersHit > 0;
+            rest.membersHit += us[r].membersHit;
+            restMembers += us[r].members;
+        }
+    }
+    size_t skip = 0, fallback = sizes.empty() ? 0 : sizes.rbegin()->first;
+    bool found = false;
+    for (std::map<size_t, Size>::const_iterator it = sizes.begin(); it != sizes.end(); ++it) {
+        const double full = std::pow(static_cast<double>(rest.membersHit) / static_cast<double>(restMembers), static_cast<double>(it->first));
+        if (full <= fdr) {
+            if (!found) {
+                fallback = skip;
+                found = true;
+            }
+            const double share = fdr / static_cast<double>(rest.units);
+            if (full <= share * static_cast<double>(rest.unitsHit) &&              // not more than these can pass
+                full <= share * static_cast<double>(testUnits(ui, member, us, skip, fdr, threads))) {
+                return skip;
+            }
+        }
+        skip = it->first;
+        rest.units -= it->second.units;
+        rest.unitsHit -= it->second.unitsHit;
+        restMembers -= it->first * it->second.units;
+        rest.membersHit -= it->second.membersHit;
+    }
+    testUnits(ui, member, us, fallback, fdr, threads);
+    return fallback;
+}
+
+std::string fixedDouble(double v, int digits) {
+    std::ostringstream o;
+    o.setf(std::ios::fixed);
+    o.precision(digits);
+    o << v;
+    return o.str();
+}
+
+const char *unitStatus(const UnitScore &x, double fdr) {
+    if (fdr > 0.0 && x.membersHit == 0) {
+        return "no_read";
+    }
+    if (!x.tested) {
+        return "not_tested";
+    }
+    return fdr <= 0.0 ? "scored" : x.fails(fdr) ? "failed" : "passed";
+}
+
+// <output DB>.unit_scores.tsv for em-abundance, see EMUnits::UNIT_COLUMNS
+void writeUnitScores(const std::string &file, const Units &ui, const std::vector<UnitScore> &us, double fdr) {
+    std::ofstream out(file.c_str());
+    if (!out) {
+        Debug(Debug::ERROR) << "Cannot write " << file << ".\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::vector<uint32_t> order(us.size());
+    for (size_t r = 0; r < us.size(); ++r) {
+        order[r] = static_cast<uint32_t>(r);
+    }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return us[a].score != us[b].score ? us[a].score > us[b].score : ui.names[a] < ui.names[b];
+    });
+    out << EMUnits::UNIT_COLUMNS << '\n';
+    for (size_t i = 0; i < order.size(); ++i) {
+        const UnitScore &x = us[order[i]];
+        const bool hit = x.membersHit > 0;
+        out << ui.names[order[i]] << '\t' << x.members << '\t' << x.membersHit << '\t' << x.reads << '\t'
+            << (hit ? fixedDouble(x.idSum / static_cast<double>(x.reads), 4) : std::string("NA")) << '\t' << fixedDouble(x.score, 4) << '\t';
+        if (hit && x.tested) {
+            out << x.q;
+        } else {
+            out << "NA";
+        }
+        out << '\t' << unitStatus(x, fdr) << '\n';
+    }
 }
 
 } // namespace
@@ -722,12 +1077,16 @@ int emreclassify(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
     Timer timer;
+    if (par.emUnitFile.empty() && par.PARAM_EM_UNIT_FDR.wasSet && par.emUnitFdr > 0.0) {
+        Debug(Debug::ERROR) << "--unit-fdr needs --unit-file.\n";
+        EXIT(EXIT_FAILURE);
+    }
 
-    // ---- genomes (--ref-group 1): groups and their lengths over the WHOLE target DB (hit or not)
+    // ---- genomes (--target-groups): groups and their lengths over the WHOLE target DB (hit or not)
     std::vector<unsigned int> genomeOfKey;
     std::vector<double> genomeLength;
     std::vector<uint64_t> keyOffset;          // start of a target in its genome, the genome's targets end to end
-    if (par.emRefGroup) {
+    if (!par.emTargetGroups.empty()) {
         DBReader<unsigned int> tdb(par.db2.c_str(), par.db2Index.c_str(), 1, DBReader<unsigned int>::USE_INDEX);
         tdb.open(DBReader<unsigned int>::NOSORT);
         unsigned int maxKey = 0;
@@ -761,6 +1120,14 @@ int emreclassify(int argc, const char **argv, const Command &command) {
     Debug(Debug::INFO) << "Loaded " << m.queryKey.size() << " reads with " << m.queryOffset.back() << " hits.\n";
     buildFragments(m, par.db1, par.emMatePair != 0);
     buildCompatibilities(m, par.reclassifyLambda, par.threads);
+    const bool unitScores = !par.emUnitFile.empty();
+    Units units;
+    if (unitScores) {
+        units = EMUnits::loadUnits(par.emUnitFile, par.db2);
+    }
+    if (FileUtil::fileExists(EMUnits::scoreFile(par.db4).c_str())) {
+        FileUtil::remove(EMUnits::scoreFile(par.db4).c_str());       // of an earlier run with the same output DB
+    }
 
     // ---- EM
     const size_t Q = m.queryKey.size(), G = m.groupCount();
@@ -775,7 +1142,7 @@ int emreclassify(int argc, const char **argv, const Command &command) {
         s.active[m.ugGroup[i]] = 1;               // genomes without a candidate stay out of the EM
     }
     runEm(m, s, invLen, par.reclassifyPriorMass, par.reclassifyMaxIterations, par.reclassifyTolerance, par.threads);
-    if (par.emFilterTopRatio > 0.0 || par.emFilterBreadthRatio > 0.0) {
+    if (par.emFilterBreadthRatio > 0.0) {
         const size_t removed = filterGroups(m, s, invLen, keyOffset, par);
         Debug(Debug::INFO) << "Group filter removed " << removed << " groups.\n";
     }
@@ -793,6 +1160,93 @@ int emreclassify(int argc, const char **argv, const Command &command) {
         for (size_t h = m.queryOffset[q]; h < m.queryOffset[q + 1]; ++h) {
             hitPost[h] = sum > 0.0 ? hitPost[h] / sum : 0.0;
         }
+    }
+
+    // ---- --unit-file: unit scores against decoy units, and the filter on them
+    if (unitScores) {
+        const double fdr = par.emUnitFdr;
+        const std::vector<size_t> top = topHits(m, hitPost, par.threads);
+        std::vector<UnitScore> us;
+        std::vector<double> member;
+        scoreUnits(m, units, top, us, member);
+        const double level = fdr > 0.0 ? fdr : 0.05;     // report only: the size still needs a level
+        const size_t skipSize = untestableSize(units, member, us, level, par.threads);
+        size_t hit = 0, failed = 0, reads = 0, failedReads = 0, skipped = 0, skippedReads = 0;
+        size_t passed[3] = { 0, 0, 0 };
+        double cut = std::numeric_limits<double>::infinity();
+        for (size_t r = 0; r < us.size(); ++r) {
+            if (us[r].membersHit == 0) {
+                continue;
+            }
+            ++hit;
+            reads += us[r].reads;
+            if (!us[r].tested) {
+                ++skipped;
+                skippedReads += us[r].reads;
+                continue;
+            }
+            passed[0] += us[r].q <= 0.01;
+            passed[1] += us[r].q <= 0.05;
+            passed[2] += us[r].q <= 0.1;
+            if (us[r].fails(fdr)) {
+                ++failed;
+                failedReads += us[r].reads;
+            } else {
+                cut = std::min(cut, us[r].score);
+            }
+        }
+        Debug(Debug::INFO) << "Unit scores: " << hit << " of " << us.size() << " units with reads (" << reads
+                           << " reads); q <= 0.01 / 0.05 / 0.1: " << passed[0] << " / " << passed[1] << " / " << passed[2] << " units";
+        if (fdr > 0.0) {
+            Debug(Debug::INFO) << "; " << failed << " units with q > " << fdr << " removed (" << failedReads
+                               << " reads left unassigned), lowest score kept " << (failed + skipped < hit ? fixedDouble(cut, 6) : std::string("-"));
+        }
+        if (skipSize > 0) {
+            Debug(Debug::INFO) << "; " << skipped << " units (" << skippedReads << " reads) of at most " << skipSize
+                               << " members (size taken from the data) not tested and kept";
+        }
+        Debug(Debug::INFO) << ".\n";
+        if (fdr > 0.0) {
+            const auto onRemoved = [&](size_t h) {           // on a removed unit and on no other
+                bool bad = false, good = false;
+                forUnitIntervals(units, m.hitResult[h], [&](const UnitInterval &iv) {
+                    (us[iv.unit].removed(fdr) ? bad : good) = true;
+                });
+                return bad && !good;
+            };
+            size_t sharedReads = 0;
+            double sharedMass = 0.0;
+#pragma omp parallel for schedule(dynamic, 256) num_threads(usableThreads(par.threads)) reduction(+:sharedReads, sharedMass)
+            for (size_t q = 0; q < Q; ++q) {
+                if (top[q] == NO_HIT) {
+                    continue;
+                }
+                const size_t begin = m.queryOffset[q], end = m.queryOffset[q + 1];
+                if (onRemoved(top[q])) {
+                    std::fill(hitPost.begin() + begin, hitPost.begin() + end, 0.0);
+                    continue;
+                }
+                double lost = 0.0, left = 0.0;
+                for (size_t h = begin; h < end; ++h) {
+                    if (hitPost[h] > 0.0 && onRemoved(h)) {
+                        lost += hitPost[h];
+                        hitPost[h] = 0.0;
+                    }
+                    left += hitPost[h];
+                }
+                if (lost > 0.0) {                            // left > 0: the top hit is still there
+                    for (size_t h = begin; h < end; ++h) {
+                        hitPost[h] /= left;
+                    }
+                    ++sharedReads;
+                    sharedMass += lost;
+                }
+            }
+            Debug(Debug::INFO) << "Hits on the failed units and on the " << us.size() - hit << " units without a top hit removed: "
+                               << sharedReads << " assigned reads share a read mass of " << fixedDouble(sharedMass, 1)
+                               << " among their other hits.\n";
+        }
+        writeUnitScores(EMUnits::scoreFile(par.db4), units, us, fdr);
     }
 
     DBWriter writer(par.db4.c_str(), par.db4Index.c_str(), par.threads, par.compressed, reader.getDbtype());
@@ -814,15 +1268,7 @@ int emreclassify(int argc, const char **argv, const Command &command) {
                     order.push_back(h);
                 }
             }
-            SORT_SERIAL(order.begin(), order.end(), [&](size_t a, size_t b) {
-                if (hitPost[a] != hitPost[b]) {
-                    return hitPost[a] > hitPost[b];
-                }
-                if (m.hitScore[a] != m.hitScore[b]) {
-                    return m.hitScore[a] > m.hitScore[b];
-                }
-                return Matcher::compareHits(m.hitResult[a], m.hitResult[b]);
-            });
+            SORT_SERIAL(order.begin(), order.end(), [&](size_t a, size_t b) { return betterHit(m, hitPost, a, b); });
             assigned += order.empty() ? 0 : 1;
             writer.writeStart(thread_idx);
             for (size_t j = 0; j < order.size(); ++j) {

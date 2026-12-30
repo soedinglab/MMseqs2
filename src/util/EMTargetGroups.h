@@ -1,7 +1,7 @@
 #ifndef EM_TARGET_GROUPS_H
 #define EM_TARGET_GROUPS_H
 
-// --target-groups for `mmseqs em --ref-group 1`: which targets of a target DB belong to one genome.
+// --target-groups for `mmseqs em` and `mmseqs em-abundance`: which targets of a target DB belong to one genome.
 #include "Debug.h"
 #include "FileUtil.h"
 #include "KSeqWrapper.h"
@@ -184,13 +184,14 @@ inline Groups load(const std::string &targetDb, const std::string &spec, unsigne
         });
         out.how = "taxonomy (" + targetDb + "_mapping)";
     } else if (spec.compare(0, 6, "field:") == 0) {
-        // field:<separator>:<n>  genome = the first n fields of the identifier (a trailing :<m> is accepted and ignored)
-        const size_t c1 = spec.find(':', 6);
+        // field:<separator>:<n>  genome = the first n fields of the identifier (a trailing :<m> is accepted and ignored).
+        // The separator is at least one character, so it can be ':' itself: field:::1
+        const size_t c1 = spec.size() > 7 ? spec.find(':', spec[6] == ':' && spec[7] != ':' ? 6 : 7) : std::string::npos;
         const std::string sep = spec.substr(6, c1 == std::string::npos ? std::string::npos : c1 - 6);
         const size_t c2 = c1 == std::string::npos ? std::string::npos : spec.find(':', c1 + 1);
         const int nG = c1 == std::string::npos ? 1 : std::atoi(spec.substr(c1 + 1, c2 == std::string::npos ? std::string::npos : c2 - c1 - 1).c_str());
         if (sep.empty() || nG < 1) {
-            Debug(Debug::ERROR) << "--target-groups " << spec << ": expected field:<separator>:<n>, e.g. field:|:1\n";
+            Debug(Debug::ERROR) << "--target-groups " << spec << ": expected field:<separator>:<n>, e.g. field:|:1 or field:::1\n";
             EXIT(EXIT_FAILURE);
         }
         hasLookup = forEachLookup(targetDb, [&](unsigned int key, const std::string &name, unsigned int) {

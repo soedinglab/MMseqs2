@@ -1082,12 +1082,13 @@ std::vector<Command> baseCommands = {
                 "mmseqs createdb reads_R1.fq.gz reads_R2.fq.gz queryDB\n"
                 "mmseqs createdb genomes/*.fna targetDB\n"
                 "mmseqs search queryDB targetDB alignmentDB tmp -a\n"
-                "mmseqs em queryDB targetDB alignmentDB emDB --ref-group 1 --mate-pair 1\n"
-                "mmseqs em-abundance queryDB targetDB emDB filtered-emDB abundance.tsv\n"
+                "mmseqs em queryDB targetDB alignmentDB emDB --target-groups source --mate-pair 1\n"
+                "mmseqs em-abundance queryDB targetDB emDB filtered-emDB abundance.tsv --target-groups source\n"
                 "# genome = the first '|'-separated field of the target identifier\n"
-                "mmseqs em queryDB targetDB alignmentDB emDB --ref-group 1 --target-groups 'field:|:1'\n"
-                "# turn off the target (group) filter (default 0.5 / 0.5)\n"
-                "mmseqs em queryDB targetDB alignmentDB emDB --filter-top-ratio 0 --filter-breadth-ratio 0\n",
+                "mmseqs em queryDB targetDB alignmentDB emDB --target-groups 'field:|:1'\n"
+                "# score units of targets (e.g. gene clusters) and remove the units with a q-value > 0.05 (--unit-fdr)\n"
+                "mmseqs em queryDB targetDB alignmentDB emDB --target-groups 'field:|:1' --unit-file units.tsv\n"
+                "mmseqs em-abundance queryDB targetDB emDB out-emDB abundance.tsv --target-groups 'field:|:1' --unit-file units.tsv\n",
                 "Yaeji Kim <yeahedge01@snu.ac.kr>",
                 "<i:queryDB> <i:targetDB> <i:alignmentDB> <o:newDB>",
                 CITATION_MMSEQS2, {{"queryDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },
@@ -1095,11 +1096,14 @@ std::vector<Command> baseCommands = {
                                           {"alignmentDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::alignmentDb },
                                           {"newDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::alignmentDb }}},
         {"em-abundance",         emabundance,          &par.abundance,            COMMAND_RESULT | COMMAND_FORMAT_CONVERSION,
-                "Per-target abundance and coverage from the output of 'mmseqs em'. --ref-group 1 reports one row per group and lists its targets in <name>.groups.tsv. Also writes the alignment DB, best hit first. --taxonomy 1 needs 'mmseqs createtaxdb'.",
+                "Per-target abundance and coverage from the output of 'mmseqs em'. --target-groups reports one row per group instead of one per target. --unit-file adds the abundance of the units that em left in <name>.units.tsv. Also writes the alignment DB, best hit first. --taxonomy 1 needs 'mmseqs createtaxdb'.",
                 "mmseqs em-abundance queryDB targetDB emDB out-emDB abundance.tsv\n"
                 "# one row per group (same --target-groups as in em)\n"
-                "mmseqs em queryDB targetDB alignmentDB emDB --ref-group 1 --target-groups 'field:|:1'\n"
-                "mmseqs em-abundance queryDB targetDB emDB out-emDB group_abundance.tsv --ref-group 1 --target-groups 'field:|:1'\n"
+                "mmseqs em queryDB targetDB alignmentDB emDB --target-groups 'field:|:1'\n"
+                "mmseqs em-abundance queryDB targetDB emDB out-emDB group_abundance.tsv --target-groups 'field:|:1'\n"
+                "# with units of targets, e.g. gene clusters (same --unit-file as in em)\n"
+                "mmseqs em queryDB targetDB alignmentDB emDB --target-groups 'field:|:1' --unit-file units.tsv\n"
+                "mmseqs em-abundance queryDB targetDB emDB out-emDB group_abundance.tsv --target-groups 'field:|:1' --unit-file units.tsv\n"
                 "# Kraken/Bracken style reports: targetDB_mapping and targetDB_taxonomy are required (mmseqs createtaxdb targetDB tmp)\n"
                 "mmseqs em-abundance queryDB targetDB emDB out-emDB abundance.report --taxonomy 1\n",
                 "Yaeji Kim <yeahedge01@snu.ac.kr>",

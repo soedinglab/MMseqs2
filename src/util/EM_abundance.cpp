@@ -10,10 +10,12 @@
 #include "FastSort.h"
 #include "EMCoverage.h"
 #include "EMTargetGroups.h"
+#include "EMUnits.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <unordered_map>
@@ -43,16 +45,15 @@ struct HitData {
     std::vector<double> abundance;            // read mass of the target
     std::vector<double> readMass;             // posterior mass of the EM's final E-step
 
-    // --ref-group 1: the unit of abundance is a group of targets (--target-groups), not a target.
-    // Empty without --ref-group.  Groups that the alignments never hit are kept (named groups) but not reported.
+    // --target-groups: abundance is that of a group of targets, not of a target.
+    // Empty without --target-groups.  Groups that the alignments never hit are kept (named groups) but not reported.
     std::vector<unsigned int> targetGroup;    // dense target -> group
     std::vector<std::string> groupName;       // "" = a target in no group, its own group (named by the target)
     std::vector<int> groupOwnTarget;          // dense target of such an own group, -1 for named groups
     std::vector<double> groupLength;          // summed length of the group's targets over the WHOLE target DB
     std::vector<size_t> groupDbTargets;       // targets of the group in the target DB
     std::vector<double> groupMass;            // read mass of the group (sum of its targets')
-    std::vector<unsigned int> groupOfKey;     // target DB key -> named group (NONE = in no group), for the members file
-    std::vector<unsigned int> lengthOfKey;    // target DB key -> sequence length
+    std::vector<unsigned int> groupOfKey;     // target DB key -> named group (NONE = in no group), for the units
 
     bool grouped() const { return !targetGroup.empty(); }
     size_t queryCount() const { return queryOffset.empty() ? 0 : (queryOffset.size() - 1); }
@@ -77,7 +78,7 @@ struct TargetStats {
     double depthSqSum;          // sum_p depth_p^2
 };
 
-// --ref-group 1: one row per group, aggregated over the group's targets.
+// --target-groups: one row per group, aggregated over the group's targets.
 //   readMass       = sum of the posteriors of all hits on the group's targets (EM read mass)
 //   abundance      = readMass scaled to 100 over the groups
 //   coverageDepth  = sum_p depth_p / groupLength   (positions of all the group's targets, hit or not)
@@ -94,6 +95,24 @@ struct GroupStats {
     double coveredLength;
     double coverageEvenness;
 };
+
+
+// --unit-file: the units of 'mmseqs em' (sets of target intervals, e.g. the genes of a gene cluster) with their scores and
+// their abundance.  A hit counts for the members that contain its midpoint, as in em.
+struct UnitTable {
+    EMUnits::Units units;
+    std::vector<std::vector<std::string> > score;   // per unit: its columns of EMUnits::UNIT_COLUMNS after the name
+    std::vector<uint32_t> order;                     // the units as em ranked them (by decreasing score)
+    std::vector<double> unitMass;                    // read mass of the unit; a hit on two of its members counts once
+    std::vector<double> memberLength;                // per member (line of the unit file): its positions on its target
+    std::vector<double> memberCovered, memberDepthSum, memberDepthSqSum;   // as in TargetStats, over these positions
+
+    std::vector<char> removed;                       // per unit: em took its hits away (--unit-fdr), it is not reported
+
+    bool active() const { return !units.names.empty(); }
+    const std::string &column(size_t unit, size_t i) const { return score[unit][i]; }
+};
+enum { UNIT_MEMBERS, UNIT_MEMBERS_HIT, UNIT_READS, UNIT_IDENTITY, UNIT_SCORE, UNIT_Q, UNIT_STATUS, UNIT_SCORE_COLUMNS };
 
 
 struct ReclassTaxContext {
@@ -373,7 +392,7 @@ static void reportInputDiagnostics(const ReclassTaxContext &ctx) {
 // Read mass of every target: the reads the final EM abundance gives the target by posterior, sum_q gamma_qt.
 // 'mmseqs em' runs one more E-step at its final theta and writes those gamma into column 3, so the sum of
 // column 3 is that E-step's posterior mass: theta's own share of the reads without the uniform prior
-// (--prior-mass).  With --ref-group 1 the read mass of a group is the sum of its targets'.
+// (--prior-mass).  With --target-groups the read mass of a group is the sum of its targets'.
 static void computeReadMass(HitData &hits) {
     const size_t targetCount = hits.targetCount();
     hits.readMass.assign(targetCount, 0.0);
@@ -389,8 +408,10 @@ static void computeReadMass(HitData &hits) {
     }
 }
 
+// also fills the coverage of the members of ut (--unit-file)
 static std::vector<TargetStats> collectTargetStats(const ReclassTaxContext &ctx,
                                                    const TargetHitIndex &byTarget,
+                                                   UnitTable &ut,
                                                    int threads) {
     const HitData &hits = ctx.hits;
     const size_t targetCount = hits.targetCount();
@@ -440,6 +461,17 @@ static std::vector<TargetStats> collectTargetStats(const ReclassTaxContext &ctx,
         for (size_t p = 0; p < depth.size(); ++p) {
             stats.depthSum += depth[p];
             stats.depthSqSum += depth[p] * depth[p];
+        }
+        if (stats.key < ut.units.byKey.size()) {
+            const std::vector<EMUnits::UnitInterval> &members = ut.units.byKey[stats.key];   // every member is on one target
+            for (size_t i = 0; i < members.size(); ++i) {
+                const size_t end = std::min(static_cast<size_t>(members[i].end), depth.size());
+                for (size_t p = static_cast<size_t>(members[i].start); p < end; ++p) {
+                    ut.memberCovered[members[i].member] += 1.0 - notCov[p];
+                    ut.memberDepthSum[members[i].member] += depth[p];
+                    ut.memberDepthSqSum[members[i].member] += depth[p] * depth[p];
+                }
+            }
         }
     }
 
@@ -520,7 +552,7 @@ static void writeProteinStats(const std::vector<TargetStats> &stats,
     fclose(handle);
 }
 
-// --ref-group 1: the target rows summed into one row per group that has at least one hit.
+// --target-groups: the target rows summed into one row per group that has at least one hit.
 static std::vector<GroupStats> collectGroupStats(const HitData &hits, const std::vector<TargetStats> &targets) {
     const size_t G = hits.groupLength.size();
     std::vector<GroupStats> g(G);
@@ -590,80 +622,16 @@ static void writeGroupStats(const std::vector<GroupStats> &stats, const HitData 
     fclose(handle);
 }
 
-// --ref-group 1: which targets make up each group.  One row per target: every target of the target DB that
-// --target-groups puts in a group (hit or not), and every hit target that is in no group (its own group).
-// Groups in the order of the abundance table, then the groups without any hit.
-//   read_mass    = sum of the target's EM posteriors, 0 without a hit
-//   group_status = hit | no_hit (no target of the group was hit; the group is not in the abundance table)
-static void writeGroupMembers(const HitData &hits, const std::vector<GroupStats> &stats,
-                              const std::string &targetDb, const std::string &path) {
-    const size_t G = hits.groupName.size();
-    std::vector<std::vector<std::pair<unsigned int, std::string> > > members(G);   // (key, identifier)
-    EMTargetGroups::forEachLookup(targetDb, [&](unsigned int key, const std::string &name, unsigned int) {
-        if (key < hits.groupOfKey.size() && hits.groupOfKey[key] != EMTargetGroups::NONE) {
-            members[hits.groupOfKey[key]].emplace_back(key, name);
-        }
-    });
-    std::unordered_map<unsigned int, std::string> nameOfKey;              // own groups: the target's identifier
-    for (size_t g = 0; g < G; ++g) {
-        if (hits.groupOwnTarget[g] >= 0) {
-            nameOfKey[hits.targetKey[hits.groupOwnTarget[g]]] = "";
-        }
-    }
-    if (!nameOfKey.empty()) {
-        EMTargetGroups::forEachLookup(targetDb, [&](unsigned int key, const std::string &name, unsigned int) {
-            std::unordered_map<unsigned int, std::string>::iterator it = nameOfKey.find(key);
-            if (it != nameOfKey.end()) {
-                it->second = name;
-            }
-        });
-    }
-    for (size_t g = 0; g < G; ++g) {
-        if (hits.groupOwnTarget[g] >= 0) {
-            const unsigned int key = hits.targetKey[hits.groupOwnTarget[g]];
-            members[g].emplace_back(key, nameOfKey[key]);
-        }
-    }
-    std::vector<unsigned int> order;
-    std::vector<char> listed(G, 0);
-    for (size_t i = 0; i < stats.size(); ++i) {
-        order.push_back(stats[i].group);
-        listed[stats[i].group] = 1;
-    }
-    for (size_t g = 0; g < G; ++g) {
-        if (!listed[g]) {
-            order.push_back(static_cast<unsigned int>(g));
-        }
-    }
-    FILE *handle = FileUtil::openFileOrDie(path.c_str(), "w", false);
-    fputs("group_id\ttarget_key\ttarget_id\ttarget_length\tread_mass\tgroup_status\n", handle);
-    for (size_t i = 0; i < order.size(); ++i) {
-        const unsigned int g = order[i];
-        std::vector<std::pair<unsigned int, std::string> > &m = members[g];
-        std::sort(m.begin(), m.end());
-        const std::string groupName = hits.groupName[g].empty() && !m.empty() ? m[0].second : hits.groupName[g];
-        const char *status = listed[g] ? "hit" : "no_hit";
-        for (size_t j = 0; j < m.size(); ++j) {
-            const unsigned int key = m[j].first;
-            const std::vector<unsigned int>::const_iterator it = std::lower_bound(hits.targetKey.begin(), hits.targetKey.end(), key);
-            const double mass = (it != hits.targetKey.end() && *it == key) ? hits.readMass[static_cast<size_t>(it - hits.targetKey.begin())] : 0.0;
-            const unsigned int len = key < hits.lengthOfKey.size() ? hits.lengthOfKey[key] : 0;
-            fprintf(handle, "%s\t%u\t%s\t%u\t%.12g\t%s\n", groupName.c_str(), key, m[j].second.c_str(), len, mass, status);
-        }
-    }
-    fclose(handle);
-}
-
-// the members file next to the abundance table: abundance.tsv -> abundance.groups.tsv
-static std::string membersPath(const std::string &abundanceFile) {
+// a file next to the abundance table: abundance.tsv -> abundance.units.tsv
+static std::string besideTable(const std::string &abundanceFile, const std::string &suffix) {
     std::string base = abundanceFile;
     if (base.size() > 4 && base.compare(base.size() - 4, 4, ".tsv") == 0) {
         base.erase(base.size() - 4);
     }
-    return base + ".groups.tsv";
+    return base + suffix;
 }
 
-// --ref-group 1: target -> group as in 'mmseqs em' (EMTargetGroups::load, same --target-groups), with the
+// --target-groups: target -> group as in 'mmseqs em' (EMTargetGroups::load, same value), with the
 // group length summed over every target of the group in the target DB (hit or not).  A hit target in no
 // group is a group of its own.
 static void assignTargetGroups(HitData &hits, const std::string &targetDb, const std::string &spec) {
@@ -680,11 +648,9 @@ static void assignTargetGroups(HitData &hits, const std::string &targetDb, const
     hits.groupOwnTarget.assign(named, -1);
     hits.groupLength.assign(named, 0.0);
     hits.groupDbTargets.assign(named, 0);
-    hits.lengthOfKey.assign(static_cast<size_t>(maxKey) + 1, 0);
     for (size_t i = 0; i < tdb.getSize(); ++i) {
         const unsigned int key = tdb.getDbKey(i);
         const size_t len = std::max<size_t>(1, tdb.getSeqLen(i));
-        hits.lengthOfKey[key] = static_cast<unsigned int>(len);
         const unsigned int g = groups.groupOfKey[key];
         if (g != EMTargetGroups::NONE) {
             hits.groupLength[g] += static_cast<double>(len);
@@ -712,6 +678,146 @@ static void assignTargetGroups(HitData &hits, const std::string &targetDb, const
     Debug(Debug::INFO) << "Groups from " << groups.how << ": " << groups.mapped << " of " << dbTargets
                        << " targets in " << named << " groups; " << own
                        << " hit targets in no group, each reported as its own group.\n";
+}
+
+// --unit-file: the units, with the scores that em left next to its output DB
+static void loadUnitTable(UnitTable &ut, const std::string &unitFile, const std::string &targetDb, const std::string &emDb) {
+    const std::string path = EMUnits::scoreFile(emDb);
+    std::ifstream in(path.c_str());
+    if (!in) {
+        Debug(Debug::ERROR) << path << " is missing. You need to run 'mmseqs em' with the same --unit-file before em-abundance: it scores "
+                            << "the units and writes this file next to its output DB (mvdb and cpdb leave it behind).\n";
+        EXIT(EXIT_FAILURE);
+    }
+    ut.units = EMUnits::loadUnits(unitFile, targetDb);
+    const size_t R = ut.units.names.size(), M = ut.units.unitOfMember.size();
+    std::vector<size_t> members(R, 0);
+    for (size_t j = 0; j < M; ++j) {
+        ++members[ut.units.unitOfMember[j]];
+    }
+    std::unordered_map<std::string, uint32_t> unitOfName;
+    for (size_t r = 0; r < R; ++r) {
+        unitOfName.emplace(ut.units.names[r], static_cast<uint32_t>(r));
+    }
+    ut.score.resize(R);
+    std::string line;
+    bool same = std::getline(in, line) && line == EMUnits::UNIT_COLUMNS;
+    while (same && std::getline(in, line)) {
+        const std::vector<std::string> column = Util::split(line, "\t");
+        const std::unordered_map<std::string, uint32_t>::const_iterator it = unitOfName.find(column.empty() ? "" : column[0]);
+        same = column.size() == UNIT_SCORE_COLUMNS + 1 && it != unitOfName.end() && ut.score[it->second].empty()
+               && column[1 + UNIT_MEMBERS] == SSTR(members[it->second]);
+        if (same) {
+            ut.score[it->second].assign(column.begin() + 1, column.end());
+            ut.order.push_back(it->second);
+        }
+    }
+    if (!same || ut.order.size() != R) {
+        Debug(Debug::ERROR) << "The units of " << unitFile << " are not those of " << path << ". Give em-abundance the --unit-file of em.\n";
+        EXIT(EXIT_FAILURE);
+    }
+    ut.removed.assign(R, 0);
+    size_t removed = 0;
+    for (size_t r = 0; r < R; ++r) {
+        ut.removed[r] = EMUnits::removedStatus(ut.column(r, UNIT_STATUS));
+        removed += ut.removed[r];
+    }
+    Debug(Debug::INFO) << removed << " of the " << R << " units were removed by em (--unit-fdr) and are not reported; their scores are in "
+                       << path << ".\n";
+    ut.unitMass.assign(R, 0.0);
+    ut.memberLength.assign(M, 0.0);
+    ut.memberCovered.assign(M, 0.0);
+    ut.memberDepthSum.assign(M, 0.0);
+    ut.memberDepthSqSum.assign(M, 0.0);
+    DBReader<unsigned int> tdb(targetDb.c_str(), (targetDb + ".index").c_str(), 1, DBReader<unsigned int>::USE_INDEX);
+    tdb.open(DBReader<unsigned int>::NOSORT);
+    for (size_t i = 0; i < tdb.getSize(); ++i) {
+        const unsigned int key = tdb.getDbKey(i);
+        if (key < ut.units.byKey.size()) {
+            const std::vector<EMUnits::UnitInterval> &v = ut.units.byKey[key];
+            const int len = static_cast<int>(tdb.getSeqLen(i));
+            for (size_t k = 0; k < v.size(); ++k) {
+                ut.memberLength[v[k].member] = static_cast<double>(std::max(0, std::min(v[k].end, len) - v[k].start));
+            }
+        }
+    }
+    tdb.close();
+}
+
+static void computeUnitMass(const HitData &hits, UnitTable &ut) {
+    std::vector<uint32_t> unitsOfHit;
+    for (size_t h = 0; h < hits.hitCount(); ++h) {
+        unitsOfHit.clear();
+        EMUnits::forUnitIntervals(ut.units, hits.hitResult[h], [&](const EMUnits::UnitInterval &iv) {
+            if (std::find(unitsOfHit.begin(), unitsOfHit.end(), iv.unit) == unitsOfHit.end()) {
+                unitsOfHit.push_back(iv.unit);
+                ut.unitMass[iv.unit] += hits.hitPosterior[h];
+            }
+        });
+    }
+}
+
+// --unit-file: one row per unit with reads that em did not remove, by decreasing score.  The coverage columns are those of the group table over
+// the members of the unit.
+//   group_id      = (--target-groups) the group of its targets, "<n> groups" if they are in several
+//   abundance_pct = read mass in percent of the read mass of all targets, like that of the targets and groups.  The units
+//                   need not add up to 100: targets can be in no unit or in several
+//   members ... unit_status: from em.  reads, identity and score count the reads with their top hit on the unit, read_mass and
+//                   the coverage columns the posteriors of all hits
+static void writeUnitStats(const HitData &hits, const UnitTable &ut, DBReader<unsigned int> &targetHeaderReader,
+                           const std::string &path) {
+    const size_t R = ut.units.names.size();
+    std::vector<double> length(R, 0.0), covered(R, 0.0), depthSum(R, 0.0), depthSqSum(R, 0.0);
+    for (size_t j = 0; j < ut.memberLength.size(); ++j) {
+        const uint32_t r = ut.units.unitOfMember[j];
+        length[r] += ut.memberLength[j];
+        covered[r] += ut.memberCovered[j];
+        depthSum[r] += ut.memberDepthSum[j];
+        depthSqSum[r] += ut.memberDepthSqSum[j];
+    }
+    // the groups of a unit; a target in no group is a group of its own (keyed after the named groups)
+    std::vector<std::vector<size_t> > groups(R);
+    const size_t named = hits.groupName.size();
+    if (hits.grouped()) {
+        for (size_t key = 0; key < ut.units.byKey.size(); ++key) {
+            const unsigned int g = key < hits.groupOfKey.size() ? hits.groupOfKey[key] : EMTargetGroups::NONE;
+            for (size_t k = 0; k < ut.units.byKey[key].size(); ++k) {
+                groups[ut.units.byKey[key][k].unit].push_back(g == EMTargetGroups::NONE ? named + key : g);
+            }
+        }
+    }
+    double total = 0.0;
+    for (size_t t = 0; t < hits.readMass.size(); ++t) {
+        total += hits.readMass[t];
+    }
+    FILE *handle = FileUtil::openFileOrDie(path.c_str(), "w", false);
+    fprintf(handle, "unit_id\t%sabundance_pct\tread_mass\tcoverage_depth\tbreadth_of_coverage\tcoverage_evenness\tcovered_length\t"
+                    "unit_length\tmembers\tmembers_hit\treads\tidentity\tscore\tq_value\tunit_status\n", hits.grouped() ? "group_id\t" : "");
+    for (size_t i = 0; i < ut.order.size(); ++i) {
+        const uint32_t r = ut.order[i];
+        if (ut.removed[r] || ut.column(r, UNIT_READS) == "0") {
+            continue;
+        }
+        fprintf(handle, "%s\t", ut.units.names[r].c_str());
+        if (hits.grouped()) {
+            std::vector<size_t> &g = groups[r];
+            std::sort(g.begin(), g.end());
+            g.erase(std::unique(g.begin(), g.end()), g.end());
+            const std::string name = g.size() != 1 ? SSTR(g.size()) + " groups"
+                                     : g[0] < named ? hits.groupName[g[0]]
+                                     : identifierForKey(targetHeaderReader, static_cast<unsigned int>(g[0] - named), 0);
+            fprintf(handle, "%s\t", name.c_str());
+        }
+        const double L = std::max(1.0, length[r]);
+        fprintf(handle, "%.12g\t%.12g\t%.12g\t%.12g\t%.12g\t%.12g\t%.0f", total > 0.0 ? 100.0 * ut.unitMass[r] / total : 0.0,
+                ut.unitMass[r], depthSum[r] / L, covered[r] / L,
+                depthSqSum[r] > 0.0 ? EMCoverage::clampUnit(depthSum[r] * depthSum[r] / (L * depthSqSum[r])) : 0.0, covered[r], length[r]);
+        for (size_t c = 0; c < UNIT_SCORE_COLUMNS; ++c) {
+            fprintf(handle, "\t%s", ut.column(r, c).c_str());
+        }
+        fputc('\n', handle);
+    }
+    fclose(handle);
 }
 
 // The surviving reads with their surviving hits, column 3 = renormalised posterior, best first.
@@ -799,6 +905,66 @@ static std::unordered_map<TaxID, double> directCountsFromStats(const std::vector
 }
 
 
+// Lowest taxon that holds at least the share threshold of a read's posterior: every (taxon, posterior) counts for the taxon
+// and for all its ancestors, then the path goes down from the root to the heaviest child while that child holds the share.
+// Above 0.5 only one child can.  Follows the tree and not the ranks, so taxa without a rank (strains) are levels as well.
+// 0 if no taxon is in the taxonomy.  taxa is sorted; clades is scratch space.
+struct CladeMass {
+    double mass;
+    TaxID parent;
+    TaxID heaviest;          // child with the highest mass, 0 = none
+    double heaviestMass;
+};
+static TaxID lowestTaxonWithShare(std::vector<std::pair<TaxID, double> > &taxa, NcbiTaxonomy *taxonomy, double threshold,
+                                  std::unordered_map<TaxID, CladeMass> &clades) {
+    clades.clear();
+    std::sort(taxa.begin(), taxa.end());
+    double total = 0.0;
+    TaxID root = 0;
+    for (size_t i = 0; i < taxa.size();) {
+        double mass = 0.0;                          // the hits of one taxon together: one walk to the root
+        const TaxID taxId = taxa[i].first;
+        for (; i < taxa.size() && taxa[i].first == taxId; ++i) {
+            mass += taxa[i].second;
+        }
+        const TaxonNode *node = taxonomy->taxonNode(taxId, false);
+        if (node == NULL) {
+            continue;                               // not in the taxonomy
+        }
+        total += mass;                              // same terms, same order as in every common ancestor: 1.0 is exact
+        while (true) {
+            const CladeMass empty = { 0.0, node->parentTaxId, 0, 0.0 };
+            clades.emplace(node->taxId, empty).first->second.mass += mass;
+            root = node->taxId;
+            const TaxonNode *parent = node->parentTaxId != node->taxId ? taxonomy->taxonNode(node->parentTaxId, false) : NULL;
+            if (parent == NULL) {
+                break;
+            }
+            node = parent;
+        }
+    }
+    for (std::unordered_map<TaxID, CladeMass>::const_iterator it = clades.begin(); it != clades.end(); ++it) {
+        const std::unordered_map<TaxID, CladeMass>::iterator parent = clades.find(it->second.parent);
+        if (parent == clades.end() || it->second.parent == it->first) {
+            continue;
+        }
+        CladeMass &p = parent->second;
+        if (p.heaviest == 0 || it->second.mass > p.heaviestMass || (it->second.mass == p.heaviestMass && it->first < p.heaviest)) {
+            p.heaviest = it->first;
+            p.heaviestMass = it->second.mass;
+        }
+    }
+    TaxID assigned = root;
+    while (assigned != 0) {
+        const CladeMass &c = clades.find(assigned)->second;
+        if (c.heaviest == 0 || c.heaviestMass < threshold * total) {
+            break;
+        }
+        assigned = c.heaviest;
+    }
+    return assigned;
+}
+
 static std::unordered_map<TaxID, double> directCountsByLca(const HitData &hits,
                                                           MappingReader &mapping,
                                                           NcbiTaxonomy *taxonomy,
@@ -816,51 +982,20 @@ static std::unordered_map<TaxID, double> directCountsByLca(const HitData &hits,
 #pragma omp parallel for schedule(dynamic, 1) num_threads(usableThreads(threads))
     for (size_t b = 0; b < blocks; ++b) {
         std::unordered_map<TaxID, double> &local = partial[b];
-        std::vector<std::pair<double, TaxID> > candidates;
-        std::vector<TaxID> chosen;
+        std::vector<std::pair<TaxID, double> > taxa;
+        std::unordered_map<TaxID, CladeMass> clades;
         for (size_t q = bounds[b]; q < bounds[b + 1]; ++q) {
-            const size_t begin = hits.queryOffset[q];
-            const size_t end = hits.queryOffset[q + 1];
-            candidates.clear();
-            double total = 0.0;
-            for (size_t h = begin; h < end; ++h) {
-                const unsigned int t = hits.hitTarget[h];
-                const TaxID taxId = mapping.lookup(hits.targetKey[t]);
-                if (taxId == 0) {
-                    continue;
-                }
-                const double p = hits.hitPosterior[h];
-                if (p <= 0.0) {
-                    continue;
-                }
-                candidates.push_back(std::make_pair(p, taxId));
-                total += p;
-            }
-            if (candidates.empty() || total <= 0.0) {
-                continue;                           // falls through to the `U` row
-            }
-            // Descending posterior; ties broken by taxid so the output is reproducible.
-            SORT_SERIAL(candidates.begin(), candidates.end(),
-                        [](const std::pair<double, TaxID> &a, const std::pair<double, TaxID> &b) {
-                            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-                        });
-            chosen.clear();
-            double cumulative = 0.0;
-            for (size_t i = 0; i < candidates.size(); ++i) {
-                chosen.push_back(candidates[i].second);
-                cumulative += candidates[i].first / total;
-                if (cumulative >= threshold) {
-                    break;
+            taxa.clear();
+            for (size_t h = hits.queryOffset[q]; h < hits.queryOffset[q + 1]; ++h) {
+                const TaxID taxId = mapping.lookup(hits.targetKey[hits.hitTarget[h]]);
+                if (taxId != 0 && hits.hitPosterior[h] > 0.0) {
+                    taxa.push_back(std::make_pair(taxId, hits.hitPosterior[h]));
                 }
             }
-            TaxID assigned = chosen[0];
-            if (chosen.size() > 1) {
-                const TaxonNode *node = taxonomy->LCA(chosen);
-                if (node != NULL) {
-                    assigned = node->taxId;
-                }
+            const TaxID assigned = lowestTaxonWithShare(taxa, taxonomy, threshold, clades);
+            if (assigned != 0) {                    // else falls through to the `U` row
+                local[assigned] += 1.0;
             }
-            local[assigned] += 1.0;
         }
     }
 
@@ -1054,9 +1189,16 @@ int emabundance(int argc, const char **argv, const Command &command) {
             EXIT(EXIT_FAILURE);
         }
     }
-    const bool withGroups = (par.emRefGroup == 1);
+    UnitTable ut;
+    if (!par.emUnitFile.empty()) {
+        loadUnitTable(ut, par.emUnitFile, par.db2, par.db3);
+    } else if (FileUtil::fileExists(EMUnits::scoreFile(par.db3).c_str())) {
+        Debug(Debug::INFO) << "'mmseqs em' scored units (" << EMUnits::scoreFile(par.db3) << "). Give em-abundance the same --unit-file to add "
+                           << "them to the output.\n";
+    }
+    const bool withGroups = !par.emTargetGroups.empty();
     if (withGroups && withTaxonomy) {
-        Debug(Debug::ERROR) << "--ref-group 1 (one row per group) and --taxonomy 1 (a taxonomy report) cannot be combined.\n";
+        Debug(Debug::ERROR) << "--target-groups (one row per group) and --taxonomy 1 (a taxonomy report) cannot be combined.\n";
         EXIT(EXIT_FAILURE);
     }
     NcbiTaxonomy *taxonomy = NULL;
@@ -1078,10 +1220,13 @@ int emabundance(int argc, const char **argv, const Command &command) {
     const size_t queryCount = ctx.hits.queryCount();
     Debug(Debug::INFO) << "Computing abundance from read mass...\n";
     computeReadMass(ctx.hits);
+    if (ut.active()) {
+        computeUnitMass(ctx.hits, ut);
+    }
     const TargetHitIndex byTarget = groupHitsByTarget(ctx.hits);
 
     Debug(Debug::INFO) << "Collecting per-target statistics...\n";
-    std::vector<TargetStats> allTargetStats = collectTargetStats(ctx, byTarget, par.threads);
+    std::vector<TargetStats> allTargetStats = collectTargetStats(ctx, byTarget, ut, par.threads);
     convertAbundanceToPercent(allTargetStats);
 
     Debug(Debug::INFO) << "Writing the alignment DB...\n";
@@ -1103,17 +1248,17 @@ int emabundance(int argc, const char **argv, const Command &command) {
 
         const std::vector<TargetStats> &targetStats = allTargetStats;
 
-        const double lcaThreshold = std::max(0.0, std::min(1.0, par.abundanceLcaThreshold));
-        if (lcaThreshold != par.abundanceLcaThreshold) {
-            Debug(Debug::WARNING) << "--lca-threshold " << par.abundanceLcaThreshold
-                                  << " is outside [0, 1] and was clamped to " << lcaThreshold
+        const double lcaPosterior = std::max(0.0, std::min(1.0, par.abundanceLcaPosterior));
+        if (lcaPosterior != par.abundanceLcaPosterior) {
+            Debug(Debug::WARNING) << "--lca-posterior " << par.abundanceLcaPosterior
+                                  << " is outside [0, 1] and was clamped to " << lcaPosterior
                                   << ". It is a cumulative posterior, not a percentage.\n";
         }
         std::unordered_map<TaxID, double> directCounts;
-        if (lcaThreshold > 0.0) {
-            Debug(Debug::INFO) << "LCA fallback: --lca-threshold " << lcaThreshold
-                               << ", assigning each read to the LCA of its top hits.\n";
-            directCounts = directCountsByLca(ctx.hits, *mapping, taxonomy, lcaThreshold, par.threads);
+        if (lcaPosterior > 0.0) {
+            Debug(Debug::INFO) << "--lca-posterior " << lcaPosterior << ": every read goes to the lowest taxon with at least this "
+                               << "share of its posterior.\n";
+            directCounts = directCountsByLca(ctx.hits, *mapping, taxonomy, lcaPosterior, par.threads);
         } else {
             directCounts = directCountsFromStats(targetStats, *mapping, queryCount);
         }
@@ -1123,22 +1268,25 @@ int emabundance(int argc, const char **argv, const Command &command) {
 
         writeKrakenReport(directCounts, cladeCounts, parentToChildren, taxonomy, totalReads, par.db5);
         writeBrackenReport(directCounts, cladeCounts, taxonomy, totalReads, par.db5 + ".bracken");
-    } else {
-        DBReader<unsigned int> targetHeaderReader((par.db2 + "_h").c_str(), (par.db2 + "_h.index").c_str(), par.threads,
-                                                  DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
-        targetHeaderReader.open(DBReader<unsigned int>::NOSORT);
+    }
+    DBReader<unsigned int> targetHeaderReader((par.db2 + "_h").c_str(), (par.db2 + "_h.index").c_str(), par.threads,
+                                              DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
+    targetHeaderReader.open(DBReader<unsigned int>::NOSORT);
+    if (!withTaxonomy) {
         if (withGroups) {
             const std::vector<GroupStats> groupStats = collectGroupStats(ctx.hits, allTargetStats);
-            Debug(Debug::INFO) << "Writing " << groupStats.size() << " groups (--ref-group 1) to " << par.db5 << ".\n";
+            Debug(Debug::INFO) << "Writing " << groupStats.size() << " groups (--target-groups) to " << par.db5 << ".\n";
             writeGroupStats(groupStats, ctx.hits, targetHeaderReader, par.db5);
-            const std::string members = membersPath(par.db5);
-            Debug(Debug::INFO) << "Writing the targets of every group to " << members << ".\n";
-            writeGroupMembers(ctx.hits, groupStats, par.db2, members);
         } else {
             writeProteinStats(allTargetStats, targetHeaderReader, par.db5);
         }
-        targetHeaderReader.close();
     }
+    if (ut.active()) {
+        const std::string unitPath = besideTable(par.db5, ".units.tsv");
+        Debug(Debug::INFO) << "Writing the units (--unit-file) to " << unitPath << ".\n";
+        writeUnitStats(ctx.hits, ut, targetHeaderReader, unitPath);
+    }
+    targetHeaderReader.close();
 
     delete mapping;
     delete taxonomy;

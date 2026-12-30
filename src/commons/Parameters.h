@@ -730,14 +730,14 @@ public:
     int reclassifyMaxIterations;
     double reclassifyTolerance;
     int reclassifyTaxonomy;
-    double abundanceLcaThreshold;
+    double abundanceLcaPosterior;
 
-    // em --ref-group / --target-groups / --mate-pair
-    int emRefGroup;
+    // em --target-groups / --mate-pair / group filter / units
     std::string emTargetGroups;
     int emMatePair;
-    double emFilterTopRatio;
     double emFilterBreadthRatio;
+    std::string emUnitFile;
+    double emUnitFdr;
 
     // for modules that should handle -h themselves
     bool help;
@@ -1102,13 +1102,13 @@ public:
     PARAMETER(PARAM_RECLASSIFY_MAX_ITER)
     PARAMETER(PARAM_RECLASSIFY_TOL)
     PARAMETER(PARAM_RECLASSIFY_TAXONOMY)
-    PARAMETER(PARAM_ABUNDANCE_LCA_THRESHOLD)
+    PARAMETER(PARAM_ABUNDANCE_LCA_POSTERIOR)
     // em / em-abundance: genomes and mate pairs
-    PARAMETER(PARAM_EM_REF_GROUP)
     PARAMETER(PARAM_EM_TARGET_GROUPS)
     PARAMETER(PARAM_EM_MATE_PAIR)
-    PARAMETER(PARAM_EM_FILTER_TOP_RATIO)
     PARAMETER(PARAM_EM_FILTER_BREADTH_RATIO)
+    PARAMETER(PARAM_EM_UNIT_FILE)
+    PARAMETER(PARAM_EM_UNIT_FDR)
 
     // for modules that should handle -h themselves
     PARAMETER(PARAM_HELP)
