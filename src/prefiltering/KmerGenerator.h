@@ -27,8 +27,9 @@ class KmerGenerator
     private:
     
         /*creates the product between two arrays and write it to the output array */
+        template <bool WriteScores, bool Sorted1, typename Index1T>
         size_t calculateArrayProduct(const short        * __restrict scoreArray1,
-                                  const size_t       * __restrict indexArray1,
+                                  const Index1T      * __restrict indexArray1,
                                   const size_t array1Size,
                                   const short        * __restrict scoreArray2,
                                   const unsigned int * __restrict indexArray2,
