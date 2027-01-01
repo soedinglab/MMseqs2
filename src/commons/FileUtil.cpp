@@ -2,16 +2,20 @@
 #include "Util.h"
 #include "Debug.h"
 #include "simd.h"
+#include "BatchReader.h"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstring>
 #include <climits>
 #include <algorithm>
+#include <mutex>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -99,6 +103,177 @@ void FileUtil::deleteTempFiles(const std::list<std::string> &tmpFiles) {
     }
 }
 
+void FileUtil::sleepInWait(unsigned int waits) {
+    usleep(10000u << std::min(waits, 7u));
+}
+
+bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds) {
+    time_t now = time(NULL);
+    if (attempts++ == 0) {
+        failedSince = now;
+    }
+    return attempts >= 100 && now - failedSince >= maxSeconds;
+}
+
+static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts) {
+    if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+        return false;
+    }
+    if (attempts > 1) {
+        if (attempts == 2) {
+            Debug(Debug::WARNING) << "Cannot access " << file << ": " << error << ", retrying\n";
+        }
+        FileUtil::sleepInWait(attempts - 1);
+    }
+    return true;
+}
+
+void FileUtil::waitBeforeReadRetry(const char *action, const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    bool isCachedMissing = error == ENOENT && FileUtil::needsDirectoryRefresh(file);
+    if ((FileUtil::isTransientError(error) || isCachedMissing) == false || waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts) == false) {
+        Debug(Debug::ERROR) << "Cannot " << action << " " << file << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+static bool isListed(const std::string &file) {
+    if (FileUtil::needsDirectoryRefresh(file) == false) {
+        return false;
+    }
+    static time_t lastListing = 0;
+    time_t now = time(NULL);
+    time_t last = __atomic_load_n(&lastListing, __ATOMIC_RELAXED);
+    if (now == last || __sync_bool_compare_and_swap(&lastListing, last, now) == false) {
+        return false;
+    }
+    std::string name = FileUtil::baseName(file);
+    DIR *directory = opendir(FileUtil::dirName(file).c_str());
+    if (directory == NULL) {
+        return false;
+    }
+    bool isFound = false;
+    for (struct dirent *entry; isFound == false && (entry = readdir(directory)) != NULL;) {
+        isFound = name == entry->d_name;
+    }
+    closedir(directory);
+    return isFound;
+}
+
+int FileUtil::openFd(const std::string &file, int flags) {
+    int fd;
+    do {
+        fd = open(file.c_str(), flags, 0666);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+int FileUtil::openListedFd(const std::string &file, int flags) {
+    int fd = openFd(file, flags);
+    int openError = errno;
+    if (fd < 0 && openError == ENOENT && isListed(file)) {
+        return openFd(file, flags);
+    }
+    errno = openError;
+    return fd;
+}
+
+int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = openListedFd(file, flags | O_CLOEXEC);
+        struct stat sb;
+        if (fd >= 0 && (size == NULL || fstat(fd, &sb) == 0)) {
+            if (size != NULL) {
+                *size = sb.st_size;
+            }
+            return fd;
+        }
+        int openError = errno;
+        if (fd >= 0) {
+            close(fd);
+        }
+        waitBeforeReadRetry((fd < 0) ? "open" : "read", file, openError, failedSince, attempts);
+    }
+}
+
+bool FileUtil::statSharedFile(const std::string &file, struct stat *sb) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    struct stat st;
+    for (;;) {
+        if (stat(file.c_str(), (sb != NULL) ? sb : &st) == 0) {
+            return true;
+        }
+        int statError = errno;
+        if (statError == ENOENT || statError == ENOTDIR) {
+            return false;
+        }
+        waitBeforeReadRetry("stat", file, statError, failedSince, attempts);
+    }
+}
+
+std::string FileUtil::readFile(const std::string &file) {
+    size_t size;
+    int fd = openSharedFd(file, O_RDONLY, &size);
+    std::string content(size, '\0');
+    FileUtil::preadAll(fd, file.c_str(), &content[0], content.size(), 0);
+    close(fd);
+    return content;
+}
+
+size_t FileUtil::tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError) {
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pread(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            readError = (count < 0) ? errno : 0;
+            return done;
+        }
+        done += count;
+    }
+    readError = 0;
+    return size;
+}
+
+bool FileUtil::waitBeforePreadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts) {
+    if ((readError <= 0 || readError == EAGAIN || isTransientError(readError)) == false
+        || waitBeforeRetry(fileName, reason, failedSince, attempts) == false) {
+        return false;
+    }
+
+    if (attempts > 1 && isTransientError(readError)) {
+        int fileFlags = fcntl(fd, F_GETFL);
+        int fdFlags = fcntl(fd, F_GETFD);
+        int reopenedFd = (fileFlags < 0 || fdFlags < 0) ? -1 : open(fileName, fileFlags);
+        if (reopenedFd >= 0) {
+            dup2(reopenedFd, fd);
+            fcntl(fd, F_SETFD, fdFlags);
+            close(reopenedFd);
+        }
+    }
+    return true;
+}
+
+void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    int readError;
+    for (size_t done = tryPreadAll(fd, data, size, offset, readError); done < size;) {
+        const char *reason = (readError == 0) ? "end of file" : strerror(readError);
+        if (waitBeforePreadRetry(fd, fileName, readError, reason, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot read " << fileName << " at offset " << offset + done
+                                << " (" << size - done << " bytes remaining): " << reason << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        size_t count = tryPreadAll(fd, data + done, size - done, offset + done, readError);
+        attempts = (count > 0) ? 0 : attempts;
+        done += count;
+    }
+}
+
 void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *data, size_t len) {
     int fd = open(pathToFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IXUSR);
     if (fd == -1) {
@@ -116,6 +291,34 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
         Debug(Debug::ERROR) << "Error closing file " << pathToFile << "!\n";
         EXIT(EXIT_FAILURE);
     }
+}
+
+static StorageType getDirectoryStorageType(const std::string &file) {
+    static std::mutex directoriesMutex;
+    static std::vector<std::pair<std::string, StorageType> > directories;
+    std::string directory = FileUtil::dirName(file);
+    std::lock_guard<std::mutex> lock(directoriesMutex);
+    for (size_t i = 0; i < directories.size(); i++) {
+        if (directories[i].first == directory) {
+            return directories[i].second;
+        }
+    }
+    StorageType storage = STORAGE_UNKNOWN;
+#ifdef __linux__
+    int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return STORAGE_UNKNOWN;
+    }
+    storage = getStorageType(fd);
+    close(fd);
+#endif
+    directories.push_back(std::make_pair(directory, storage));
+    return storage;
+}
+
+bool FileUtil::needsDirectoryRefresh(const std::string &file) {
+    StorageType storage = getDirectoryStorageType(file);
+    return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 }
 
 std::string FileUtil::dirName(const std::string &file) {
@@ -343,13 +546,13 @@ std::vector<std::string> FileUtil::findDatafiles(const char * datafiles){
     std::string checkName = baseName + ".0";
     std::vector<std::string> filenames;
     size_t cnt = 0;
-    while(FileUtil::fileExists(checkName.c_str()) == true){
+    while(statSharedFile(checkName) == true){
         filenames.push_back(checkName);
         cnt++;
         checkName = baseName + "." + SSTR(cnt);
     }
     if(cnt == 0){
-        if(FileUtil::fileExists(baseName.c_str())){
+        if(statSharedFile(baseName)){
             filenames.push_back(baseName);
         }
     }
@@ -357,9 +560,11 @@ std::vector<std::string> FileUtil::findDatafiles(const char * datafiles){
 }
 
 void FileUtil::remove(const char * file ) {
-    if (std::remove(file) != 0){
-        Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    while (std::remove(file) != 0 && errno != ENOENT) {
+        int removeError = errno;
+        waitBeforeReadRetry("delete", file, removeError, failedSince, attempts);
     }
 }
 
@@ -401,31 +606,19 @@ void FileUtil::move(const char * src, const char * dst) {
 
 int FileUtil::parseDbType(const char *name) {
     std::string dbTypeFile = std::string(name) + ".dbtype";
-    if (FileUtil::fileExists(dbTypeFile.c_str()) == false) {
+    struct stat sb;
+    if (statSharedFile(dbTypeFile, &sb) == false) {
         return Parameters::DBTYPE_GENERIC_DB;
     }
 
-    size_t fileSize = FileUtil::getFileSize(dbTypeFile);
+    size_t fileSize = sb.st_size;
     if (fileSize != sizeof(int)) {
         Debug(Debug::ERROR) << "File size of " << dbTypeFile << " seems to be wrong!\n";
         Debug(Debug::ERROR) << "It should have 4 bytes but it has " <<  fileSize << " bytes.";
         EXIT(EXIT_FAILURE);
     }
-    FILE *file = fopen(dbTypeFile.c_str(), "r");
-    if (file == NULL) {
-        Debug(Debug::ERROR) << "Could not open data file " << dbTypeFile << "!\n";
-        EXIT(EXIT_FAILURE);
-    }
     int dbtype;
-    size_t result = fread(&dbtype, 1, fileSize, file);
-    if (result != fileSize) {
-        Debug(Debug::ERROR) << "Could not read " << dbTypeFile << "!\n";
-        EXIT(EXIT_FAILURE);
-    }
-    if (fclose(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close file " << dbTypeFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    memcpy(&dbtype, readFile(dbTypeFile).data(), sizeof(int));
 #if SIMDE_ENDIAN_ORDER == SIMDE_ENDIAN_BIG
     dbtype = __builtin_bswap32(dbtype);
 #endif

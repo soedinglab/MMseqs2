@@ -36,6 +36,10 @@ public:
         return 1 + ((x - 1) / y);
     }
 
+    static size_t roundUp(size_t value, size_t step) {
+        return (value + step - 1) / step * step;
+    }
+
     static bool isWithinModRang(unsigned int start, unsigned int end, unsigned int n, unsigned int mod){
         unsigned int startRange = start % mod;  // % = mod
         unsigned int endRange = end % mod;
