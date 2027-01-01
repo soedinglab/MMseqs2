@@ -40,8 +40,16 @@ public:
     KSeqFile(const char* file, size_t start = 0, size_t end = SIZE_MAX);
     bool ReadEntry();
     ~KSeqFile();
+
+    struct InputFile {
+        int fd;
+        std::string fileName;
+        size_t offset;
+        // SIZE_MAX for a pipe
+        size_t fileSize;
+    };
 private:
-    FILE* file;
+    InputFile file;
     size_t end;
 };
 
@@ -63,6 +71,7 @@ public:
     ~KSeqGzip();
 private:
     gzFile file;
+    std::string fileName;
 };
 #endif
 
@@ -76,6 +85,7 @@ public:
     ~KSeqBzip();
 private:
     BZFILE *file;
+    std::string fileName;
 };
 #endif
 
@@ -97,11 +107,10 @@ public:
     ~KSeqZstd();
 
     struct ZstdFile {
-        FILE* file;
+        KSeqFile::InputFile inputFile;
         ZSTD_DStream* dstream;
         ZSTD_inBuffer input;
         size_t toRead;
-        size_t position;
         size_t end;
         size_t outputPosition;
         size_t outputEnd;
