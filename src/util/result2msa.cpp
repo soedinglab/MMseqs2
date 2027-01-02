@@ -74,7 +74,7 @@ int result2msa(int argc, const char **argv, const Command &command) {
         queryHeaderReader = targetHeaderReader;
     }
     const unsigned int qMaxSeqLen = qDbr->getMaxSeqLen();
-    const unsigned int msaMaxSeqLen = par.allowDeletion ? std::max(tDbr->getMaxSeqLen(), qMaxSeqLen) : qMaxSeqLen;
+    const unsigned int msaMaxSeqLen = par.allowDeletion ? std::max(static_cast<unsigned int>(tDbr->getMaxSeqLen()), qMaxSeqLen) : qMaxSeqLen;
 
     DBConcat *seqConcat = NULL;
     DBReader<DBKeyType> *refReader = NULL;

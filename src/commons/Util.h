@@ -99,6 +99,8 @@ public:
 
     static char touchMemory(const char* memory, size_t size);
 
+    static void releasePages(void *memory, size_t size);
+
     // Wrap posix_madvise with errno-aware logging. Returns posix_madvise's
     // return value (errno-valued, 0 on success). Severity is WARNING for
     // benign cases (advisory SEQUENTIAL hint failures, or EINVAL on
@@ -393,6 +395,9 @@ public:
     }
 
     static int omp_thread_count();
+
+    // all threads outside a parallel region, one inside
+    static int ompAvailableThreads();
 
     static std::string removeWhiteSpace(std::string in);
 

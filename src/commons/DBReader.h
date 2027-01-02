@@ -15,6 +15,7 @@
 #include "Parameters.h"
 #include "FileUtil.h"
 #include "Debug.h"
+#include "BatchReader.h"
 
 #define ZSTD_STATIC_LINKING_ONLY // ZSTD_findDecompressedSize
 #include <zstd.h>
@@ -57,13 +58,15 @@ struct DBFiles {
     };
 };
 
+class MemoryMapped;
+
 template <typename T>
 class DBReader : public MemoryTracker {
 public:
     struct Index {
         T id;
         size_t offset;
-        unsigned int length;
+        size_t length;
 
         // we need a non-strict-weak ordering function here
         // so our upper_bound call works correctly
@@ -194,7 +197,7 @@ public:
     DBReader(const char* dataFileName, const char* indexFileName, int threads, int mode);
 
     DBReader(Index* index, size_t size, size_t aaDbSize, T lastKey,
-             int dbType, unsigned int maxSeqLen, int threads);
+             int dbType, size_t maxSeqLen, int threads);
 
     static const int DELTA_NONE = 0;
     static const int DELTA_SEQ  = 1;
@@ -238,10 +241,10 @@ public:
 
     size_t getSize() const;
 
-    unsigned int getMaxSeqLen(){ 
+    size_t getMaxSeqLen(){
             return (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE ) ) ?
-                    (std::max(maxSeqLen, 1u)) / Sequence::PROFILE_READIN_SIZE :
-                    (std::max(maxSeqLen, 2u));
+                    (std::max(maxSeqLen, (size_t) 1)) / Sequence::PROFILE_READIN_SIZE :
+                    (std::max(maxSeqLen, (size_t) 2));
     }
 
     T getDbKey(size_t id);
@@ -256,19 +259,14 @@ public:
             Debug(Debug::ERROR) << "getSeqLen: local id (" << id << ") >= db size (" << size << ")\n";
             EXIT(EXIT_FAILURE);
         }
-        unsigned int length;
-        if (local2id != NULL) {
-            length=index[local2id[id]].length;
-        }else{
-            length=index[id].length;
-        }
+        size_t length = getEntryLen(id);
 
         if(Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE ) ){
             // -1 null byte
-            return (std::max(length, 1u) - 1u) / Sequence::PROFILE_READIN_SIZE;
+            return (std::max(length, (size_t) 1) - 1) / Sequence::PROFILE_READIN_SIZE;
         }else{
             // -2 newline and null byte
-            return (std::max(length, 2u) - 2u);
+            return (std::max(length, (size_t) 2) - 2);
         }
     }
 
@@ -284,13 +282,35 @@ public:
         if (local2id != NULL) {
             return index[local2id[id]].length;
         }else{
-            return index[id].length;
+            return index[findLoadedIndexPos(id)].length;
         }
     }
 
     size_t maxCount(char c);
 
     void remapData();
+
+    // after openBatchReader
+    void loadData(size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids = NULL);
+    void prefetchData(size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids = NULL, const std::vector<BatchReader::ReadRequest> *entryRequests = NULL);
+    void loadData(const std::vector<DBKeyType> &ids);
+    // all threads of a team call it with the same ids
+    void prefetchData(const std::vector<DBKeyType> &ids);
+    void openBatchReader();
+    void openMarkedEntries(int indexFd = -1, const std::string &indexFile = "");
+    bool markEntry(size_t id) {
+        uint64_t bit = 1ull << (id % 64);
+        return (__sync_fetch_and_or(&entryMarks[id / 64], bit) & bit) == 0;
+    }
+    bool isEntryMarked(size_t id) const {
+        return ((__atomic_load_n(&entryMarks[id / 64], __ATOMIC_RELAXED) >> (id % 64)) & 1) != 0;
+    }
+
+    void loadMarkedEntries(size_t bytes, char *buffer = NULL, size_t bufferSize = 0);
+    size_t getMarkedEntriesMemory() const { return (size / 64 + 1) * (sizeof(uint64_t) + sizeof(LoadedEntries)); }
+
+    static const size_t MARKED_READ_SIZE = 1024 * 1024;
+    char *getDataFromLoadedBuffer(size_t id);
 
     size_t bsearch(const Index * index, size_t size, T value);
 
@@ -335,6 +355,7 @@ public:
     static const unsigned int USE_LOOKUP_REV = 16;
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
+    static const unsigned int USE_LAZY_INDEX = 512;
 
 
     // compressed
@@ -377,6 +398,12 @@ public:
 
     bool readIndex(char *data, size_t indexDataSize, Index *index, size_t & dataSize);
 
+    void loadIndex(char *indexDataChar = NULL, size_t indexDataSize = 0);
+    void loadIndex(int fd, const std::string &fileName, size_t first, size_t end);
+    char *mapIndexData(MemoryMapped &indexData);
+
+    void readIndexLines(char *data, size_t begin, size_t end, std::vector<Index> &records);
+
     void readLookup(char *data, size_t dataSize, LookupEntry *lookup);
 
     void readSource(char *data, size_t dataSize, SourceEntry *source);
@@ -392,6 +419,8 @@ public:
     void sortIndex(bool isSortedById);
     void sortIndex(float *weights);
     bool isSortedByOffset();
+
+    bool hasPlainEntries() const { return compression == UNCOMPRESSED && padded == 0; }
 
     void unmapData();
 
@@ -453,7 +482,7 @@ public:
     };
 
     struct comparePairBySeqLength {
-        bool operator() (const std::pair<size_t, unsigned int>& lhs, const std::pair<size_t, unsigned int>& rhs) const{
+        bool operator() (const std::pair<size_t, size_t>& lhs, const std::pair<size_t, size_t>& rhs) const{
             if(lhs.second > rhs.second)
                 return true;
             if(rhs.second > lhs.second)
@@ -517,10 +546,24 @@ public:
 
     void setSequentialAdvice();
 
+    void releaseDataPages();
     void decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize, size_t *startEntry, size_t *numEntries);
 
 private:
     void checkClosed() const;
+    size_t findLoadedIndexPos(size_t id) const {
+        if (markedIndexFd >= 0) {
+            return loadedEntries[id / 64].indexOffset + __builtin_popcountll(loadedEntries[id / 64].marks & ((1ull << (id % 64)) - 1));
+        }
+        return id - indexFirst;
+    }
+    size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
+    size_t planReadRequests(size_t idBegin, size_t idEnd, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstIds);
+    void locateIdEntry(size_t id, BatchReader::ReadRequest &entry);
+    size_t planIdReadRequests(const std::vector<DBKeyType> &ids, const std::vector<BatchReader::ReadRequest> *entryRequests,
+                              std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstIds);
+    char *allocateReadBuffer(size_t bytes);
+    void readMarkedEntries(bool isReadingIndex);
 
     int threads;
 
@@ -545,7 +588,7 @@ private:
     // Last Key in Index
     T lastKey;
     // max seqLen
-    unsigned int maxSeqLen;
+    size_t maxSeqLen;
     // flag to check if db was closed
     int closed;
     // stores the dbtype (if dbtype file exists)
@@ -558,7 +601,10 @@ private:
     size_t * compressedBufferSizes;
     ZSTD_DStream ** dstream;
 
+    size_t indexSize = 0;
     Index * index;
+    // id of index[0]
+    size_t indexFirst = 0;
     size_t lookupSize;
     LookupEntry * lookup;
     size_t sourceSize;
@@ -569,6 +615,39 @@ private:
     // 64-bit under MMSEQS_INT64_IDS, so this stays 4 bytes/entry in the default build.
     DBLocalId * id2local;
     DBLocalId * local2id;
+
+    std::vector<int> dataFds;
+    // without O_DIRECT for key loads
+    std::vector<int> bufferedFds;
+    BatchReader * batchReader = NULL;
+    struct EntryReadBuffer {
+        char *buffer;
+        size_t allocatedSize;
+        size_t idBegin;
+        size_t idEnd;
+        std::vector<BatchReader::ReadRequest> readRequests;
+        std::vector<size_t> requestFirstIds;
+        bool isIdLoad;
+        bool isPrefetched;
+    };
+    EntryReadBuffer loadedBuffer = EntryReadBuffer();
+    EntryReadBuffer prefetchBuffer = EntryReadBuffer();
+    // one request per id of prefetchData
+    std::vector<BatchReader::ReadRequest> prefetchIdRequests;
+
+    // marked entries of 64 ids
+    struct LoadedEntries {
+        uint64_t marks;
+        size_t indexOffset;
+        size_t bufferOffset;
+    };
+    uint64_t *entryMarks = NULL;
+    LoadedEntries *loadedEntries = NULL;
+    int markedIndexFd = -1;
+    std::string markedIndexFile;
+
+    bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids,
+                             const std::vector<BatchReader::ReadRequest> *entryRequests);
 
     bool dataMapped;
     int accessType;

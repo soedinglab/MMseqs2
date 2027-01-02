@@ -407,6 +407,27 @@ void Util::adviseHugePages(void* addr, size_t len) {
 #endif
 }
 
+void Util::releasePages(void *MAYBE_UNUSED(memory), size_t MAYBE_UNUSED(size)) {
+#ifdef MADV_DONTNEED
+    if (memory == NULL) {
+        return;
+    }
+    size_t pageSize = getPageSize();
+    size_t begin = ((size_t) memory + pageSize - 1) / pageSize;
+    size_t end = ((size_t) memory + size) / pageSize;
+    size_t pages = (end > begin) ? end - begin : 0;
+    int threads = ompAvailableThreads();
+#pragma omp parallel for schedule(static) num_threads(threads)
+    for (int i = 0; i < threads; i++) {
+        size_t from = begin + pages * i / threads;
+        size_t to = begin + pages * (i + 1) / threads;
+        if (from < to) {
+            madvise((void *) (from * pageSize), (to - from) * pageSize, MADV_DONTNEED);
+        }
+    }
+#endif
+}
+
 char Util::touchMemory(const char *memory, size_t size) {
     Util::madviseLogged((void*)memory, size, POSIX_MADV_WILLNEED, "touchMemory");
     if(size > Util::getTotalSystemMemory()){
@@ -440,11 +461,7 @@ char Util::touchMemory(const char *memory, size_t size) {
 size_t Util::ompCountLines(const char* data, size_t dataSize, unsigned int MAYBE_UNUSED(threads)) {
     size_t cnt = 0;
 #ifdef OPENMP
-    int threadCnt = 1;
-    const int totalThreadCnt = threads;
-    if (totalThreadCnt >= 4) {
-        threadCnt = 4;
-    }
+    int threadCnt = std::max(static_cast<int>(threads), 1);
 #endif
 
     size_t pageSize = getPageSize();
@@ -511,6 +528,15 @@ int Util::omp_thread_count() {
     n += 1;
     return n;
 }
+
+int Util::ompAvailableThreads() {
+    int threads = 1;
+#ifdef OPENMP
+    threads = (omp_in_parallel() == 0) ? omp_get_max_threads() : 1;
+#endif
+    return threads;
+}
+
 std::map<DBKeyType, std::string> Util::readLookup(const std::string& file, const unsigned char removeSplit) {
     std::map<DBKeyType, std::string> mapping;
     if (file.length() > 0) {
