@@ -407,6 +407,11 @@ Orf::SequenceLocation Orf::parseOrfHeader(const char *data) {
     Orf::SequenceLocation loc;
     if(found == false){
         loc.id = DB_KEY_INVALID;
+        loc.from = 0;
+        loc.to = 0;
+        loc.hasIncompleteStart = false;
+        loc.hasIncompleteEnd = false;
+        loc.strand = Orf::STRAND_PLUS;
         return loc;
     }
 
